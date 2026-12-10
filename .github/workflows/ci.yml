@@ -11,7 +11,6 @@ concurrency:
 
 env:
   AIKEN_VERSION: v1.1.24 # keep in step with on-chain/aiken.toml
-  NODE_VERSION: "22"
 
 jobs:
   check:
@@ -28,7 +27,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: off-chain/package-lock.json
 
@@ -60,6 +59,8 @@ jobs:
 
   integration:
     name: Devnet integration
+    # Slow; devs run it locally. Gate master only.
+    if: github.event_name == 'push'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -77,7 +78,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: off-chain/package-lock.json
 
