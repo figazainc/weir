@@ -4,6 +4,14 @@ build/
 dist/
 # Generated code (e.g. blueprint bundled into the off-chain library)
 *.generated.ts
+# CIP-57 blueprint: written by the on-chain build
+/on-chain/plutus.json
+/blueprint/plutus.json
+
+# Yaci DevKit runtime output
+/devnet/.yaci-devnet.log
+/devnet/logs/
+/devnet/yaci-cli.history
 
 # Dependencies
 node_modules/
