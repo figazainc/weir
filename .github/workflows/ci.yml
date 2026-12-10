@@ -11,28 +11,32 @@ concurrency:
 
 env:
   AIKEN_VERSION: v1.1.24 # keep in step with on-chain/aiken.toml
+  YACI_DEVKIT_VERSION: 0.12.0
+  JUST_VERSION: 1.59.0
 
 jobs:
   check:
     name: Lint, typecheck, unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: extractions/setup-just@v2
+      - uses: extractions/setup-just@dd310ad5a97d8e7b41793f8ef055398d51ad4de6 # v2.0.0
+        with:
+          just-version: ${{ env.JUST_VERSION }}
 
-      - uses: aiken-lang/setup-aiken@v1
+      - uses: aiken-lang/setup-aiken@1728a4be43be099752e22d8b841706caaa6fdd88 # v1.0.4
         with:
           version: ${{ env.AIKEN_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: off-chain/package-lock.json
 
       - name: Cache Aiken packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: on-chain/build/packages
           key: aiken-${{ env.AIKEN_VERSION }}-${{ hashFiles('on-chain/aiken.lock') }}
@@ -43,7 +47,7 @@ jobs:
 
       - name: Install off-chain deps
         working-directory: off-chain
-        run: npm ci --no-fund --no-audit
+        run: npm ci --ignore-scripts --no-fund --no-audit
 
       - name: Build
         run: just build
@@ -68,32 +72,34 @@ jobs:
       # Fail instead of skipping if the devnet never comes up.
       CARDANO_INIT_REQUIRE_DEVNET: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: extractions/setup-just@v2
+      - uses: extractions/setup-just@dd310ad5a97d8e7b41793f8ef055398d51ad4de6 # v2.0.0
+        with:
+          just-version: ${{ env.JUST_VERSION }}
 
-      - uses: aiken-lang/setup-aiken@v1
+      - uses: aiken-lang/setup-aiken@1728a4be43be099752e22d8b841706caaa6fdd88 # v1.0.4
         with:
           version: ${{ env.AIKEN_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: off-chain/package-lock.json
 
       - name: Cache Aiken packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: on-chain/build/packages
           key: aiken-${{ env.AIKEN_VERSION }}-${{ hashFiles('on-chain/aiken.lock') }}
 
       - name: Install Yaci DevKit
-        run: npm install -g @bloxbean/yaci-devkit
+        run: npm install -g --ignore-scripts "@bloxbean/yaci-devkit@${YACI_DEVKIT_VERSION}"
 
       - name: Install off-chain deps
         working-directory: off-chain
-        run: npm ci --no-fund --no-audit
+        run: npm ci --ignore-scripts --no-fund --no-audit
 
       - name: Build blueprint
         run: just build-on-chain
@@ -103,7 +109,7 @@ jobs:
 
       - name: Upload devnet log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: devnet-log
           path: devnet/.yaci-devnet.log
