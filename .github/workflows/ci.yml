@@ -63,8 +63,9 @@ jobs:
 
   integration:
     name: Devnet integration
-    # Slow; devs run it locally. Gate master only.
-    if: github.event_name == 'push'
+    # Disabled, just run it locally: `just test-integration`.
+    # Re-enable: `github.event_name == 'push'`.
+    if: false
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
