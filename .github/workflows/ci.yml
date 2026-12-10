@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AIKEN_VERSION: v1.1.24 # keep in step with on-chain/aiken.toml
+  NODE_VERSION: "22"
+
+jobs:
+  check:
+    name: Lint, typecheck, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: extractions/setup-just@v2
+
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: ${{ env.AIKEN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: off-chain/package-lock.json
+
+      - name: Cache Aiken packages
+        uses: actions/cache@v4
+        with:
+          path: on-chain/build/packages
+          key: aiken-${{ env.AIKEN_VERSION }}-${{ hashFiles('on-chain/aiken.lock') }}
+
+      - name: Aiken format
+        working-directory: on-chain
+        run: aiken fmt --check
+
+      - name: Install off-chain deps
+        working-directory: off-chain
+        run: npm ci --no-fund --no-audit
+
+      - name: Build
+        run: just build
+
+      - name: Typecheck
+        working-directory: off-chain
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: |
+          just test-on-chain
+          just test-off-chain
+
+  integration:
+    name: Devnet integration
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Fail instead of skipping if the devnet never comes up.
+      CARDANO_INIT_REQUIRE_DEVNET: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: extractions/setup-just@v2
+
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: ${{ env.AIKEN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: off-chain/package-lock.json
+
+      - name: Cache Aiken packages
+        uses: actions/cache@v4
+        with:
+          path: on-chain/build/packages
+          key: aiken-${{ env.AIKEN_VERSION }}-${{ hashFiles('on-chain/aiken.lock') }}
+
+      - name: Install Yaci DevKit
+        run: npm install -g @bloxbean/yaci-devkit
+
+      - name: Install off-chain deps
+        working-directory: off-chain
+        run: npm ci --no-fund --no-audit
+
+      - name: Build blueprint
+        run: just build-on-chain
+
+      - name: Integration test
+        run: just test-integration
+
+      - name: Upload devnet log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devnet-log
+          path: devnet/.yaci-devnet.log
+          if-no-files-found: ignore
