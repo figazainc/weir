@@ -1,5 +1,5 @@
-# Off-chain component (MeshJS + contracts-library, beta) — GiftCard gated by
-# the Settings protocol's pause flag
+# Off-chain component (MeshJS + contracts-library, beta) — weir vault
+# bindings; for now, the vault's Settings instance
 # Part of weir
 #
 # @meshsdk/core is pinned exactly in package.json, within the Mesh 2 peer
@@ -30,31 +30,23 @@ test: _install
 dev: _install
     npm run start
 
-# Launch the Settings instance (pause_protocol = false), owned by your wallet's
-# key, and save it to settings.json. Gift cards are bound to it. <delay> is the
-# minimum ms between proposing a change and applying it.
-settings-init delay="0": _install
-    npx tsx src/cli.ts settings-init {{delay}}
+# Launch the vault's Settings instance (deposits unpaused, no adapters), owned
+# by your wallet's key, and save it to settings.json. <stake_pool> is the pool
+# id in hex (56 chars); <delay> is the minimum ms between proposing a change
+# and applying it. Submits to the local devnet if one is running (INDEXER_URL
+# in ../.env), else to Demeter (needs DEMETER_API_KEY). Needs MNEMONIC either
+# way — see .env.example.
+settings-init stake_pool delay="0": _install
+    npx tsx src/cli.ts settings-init {{stake_pool}} {{delay}}
 
-# Pause the protocol: propose pause_protocol = true, then apply it.
+# Pause deposits and deployments: propose deposits_paused = true, then apply
+# it. Exits are never paused.
 pause: _install
     npx tsx src/cli.ts pause
 
-# Unpause the protocol: propose pause_protocol = false, then apply it.
+# Unpause deposits: propose deposits_paused = false, then apply it.
 unpause: _install
     npx tsx src/cli.ts unpause
-
-# Create a gift card: mint a token and lock <lovelace> at the script address.
-# Submits to the local devnet if one is running (INDEXER_URL in ../.env), else
-# to Demeter (needs DEMETER_API_KEY). Needs MNEMONIC either way — see
-# .env.example.
-create token lovelace: _install
-    npx tsx src/cli.ts create {{token}} {{lovelace}}
-
-# Redeem the gift card produced by the create transaction <txhash>. Fails while
-# the protocol is paused.
-redeem txhash: _install
-    npx tsx src/cli.ts redeem {{txhash}}
 
 clean:
     @rm -rf node_modules dist

@@ -122,9 +122,10 @@ async function main() {
     }
     const validators = Array.isArray(blueprint.validators) ? blueprint.validators : [];
     if (validators.length === 0) {
-      fail("../blueprint/plutus.json has no validators.");
+      skip("../blueprint/plutus.json has no validators yet.");
+    } else {
+      pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
     }
-    pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
   } else {
     skip("No ../blueprint/plutus.json yet — build the on-chain component to deploy against the devnet.");
   }

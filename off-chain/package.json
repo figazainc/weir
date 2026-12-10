@@ -1,7 +1,7 @@
 {
   "name": "weir-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for weir — importable as a library",
+  "description": "Off-chain bindings for the weir vault (contracts-library Settings) — importable as a library",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

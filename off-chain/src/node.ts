@@ -9,13 +9,12 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
-import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
+import { chainTime, type SettingsDeployment, VaultSettingsInstance } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
 // Settings deployment, and wiring up a provider + wallet. Importing this in a
 // browser bundle would pull in `node:fs` (via dotenv); frontends import the
-// package root ("." → ./contract + ./settings), which already carries the
+// package root ("." → ./blueprint + ./settings), which already carries the
 // bundled blueprint, and build their own BrowserWallet.
 
 const NETWORK_IDS = { preview: 0, preprod: 0, mainnet: 1 } as const;
@@ -34,13 +33,13 @@ const demeterUrl = (network: Network, apiKey: string) =>
 //     needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
 //   • INDEXER_URL absent → Demeter's Blockfrost-compatible API, which needs
 //     DEMETER_API_KEY.
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+export type NodeProvider = BlockfrostProvider | YaciProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
   | { kind: "blockfrost"; url: string };
 
-export type GiftCardEnv = {
+export type ChainEnv = {
   network: Network;
   networkId: 0 | 1;
   provider: ProviderConfig;
@@ -48,7 +47,7 @@ export type GiftCardEnv = {
 };
 
 export type EnvResult =
-  | { ok: true; env: GiftCardEnv }
+  | { ok: true; env: ChainEnv }
   | { ok: false; missing: string[] };
 
 /**
@@ -107,7 +106,7 @@ export function loadEnv(
 }
 
 /** Construct the chain provider described by the resolved environment. */
-export function createProvider(config: ProviderConfig): ChainProvider {
+export function createProvider(config: ProviderConfig): NodeProvider {
   if (config.kind === "yaci") {
     // Two-arg form wires up the faucet/topup admin API when available.
     return config.adminUrl
@@ -126,8 +125,8 @@ export function createProvider(config: ProviderConfig): ChainProvider {
  * the latest block's time and slot.
  */
 export async function resolveNetwork(
-  env: GiftCardEnv,
-  provider: ChainProvider,
+  env: ChainEnv,
+  provider: NodeProvider,
 ): Promise<NetworkInput> {
   if (env.provider.kind !== "yaci") return env.network;
 
@@ -180,9 +179,9 @@ export function saveDeployment(
  * Wire up a provider (Yaci devnet or Demeter, per the environment) and a
  * mnemonic-backed MeshWallet. The wallet is initialized and ready to use.
  */
-export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
+export async function createWalletFromEnv(env: ChainEnv): Promise<{
   wallet: MeshWallet;
-  provider: ChainProvider;
+  provider: NodeProvider;
 }> {
   // The wallet and the contracts share this one provider object on purpose:
   // MeshWallet reads its UTxOs through the provider's shared cache (kept for
@@ -200,32 +199,23 @@ export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
 }
 
 /**
- * Wire up the provider, the wallet, the Settings instance in `deployment`, and
- * a GiftCardContract gated by it. Backend convenience; a frontend constructs
- * ProtocolSettings / GiftCardContract directly with its own wallet.
+ * Wire up the provider, the wallet and the Settings instance in `deployment`.
+ * Backend convenience; a frontend constructs VaultSettingsInstance directly
+ * with its own wallet.
  */
-export async function createGiftCardContractFromEnv(options: {
-  env: GiftCardEnv;
+export async function createSettingsFromEnv(options: {
+  env: ChainEnv;
   deployment: SettingsDeployment;
 }): Promise<{
-  contract: GiftCardContract;
-  settings: ProtocolSettings;
+  settings: VaultSettingsInstance;
   wallet: MeshWallet;
-  provider: ChainProvider;
+  provider: NodeProvider;
 }> {
   const { env, deployment } = options;
   const { wallet, provider } = await createWalletFromEnv(env);
   const network = await resolveNetwork(env, provider);
-
-  const settings = new ProtocolSettings({ provider, wallet, network, deployment });
-  const contract = new GiftCardContract({
-    provider,
-    network,
-    wallet,
-    settings: settings.ref,
-  });
-
-  return { contract, settings, wallet, provider };
+  const settings = new VaultSettingsInstance({ provider, wallet, network, deployment });
+  return { settings, wallet, provider };
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -238,7 +228,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * see a stale wallet.
  */
 export async function waitForTx(
-  provider: ChainProvider,
+  provider: NodeProvider,
   txHash: string,
   address?: string,
   timeoutMs = 180_000,
@@ -265,7 +255,7 @@ export async function waitForTx(
  * validity range starting there is accepted.
  */
 export async function waitUntil(
-  provider: ChainProvider,
+  provider: NodeProvider,
   time: number,
   timeoutMs = 600_000,
 ): Promise<void> {
@@ -287,7 +277,7 @@ export async function waitUntil(
  * `ada` is the amount in **ADA** (Yaci's topup unit), not lovelace.
  */
 export async function topupOnDevnet(
-  provider: ChainProvider,
+  provider: NodeProvider,
   address: string,
   ada: string,
 ): Promise<boolean> {

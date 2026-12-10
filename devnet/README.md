@@ -14,7 +14,7 @@ It is a development/testing tool, never deployed, which is why it fills the
 | Command | What it does |
 |---|---|
 | `just test` | **Self-contained.** Spins up a throwaway devnet, runs the integration test against it, then tears it down — one command, no `just dev` first. If `yaci-devkit` isn't installed, it skips and passes (so CI without it stays green). |
-| `just dev` | Start a **persistent** devnet (for iterating on transactions with the off-chain `create`/`redeem`) and write its connection details into `../.env`. Long-running — Ctrl-C to stop. |
+| `just dev` | Start a **persistent** devnet (for iterating on transactions with the off-chain commands) and write its connection details into `../.env`. Long-running — Ctrl-C to stop. |
 | `just clean` | Stop the devnet and clear the connection details from `../.env`. |
 | `just build` | No-op (a devnet has nothing to build). |
 

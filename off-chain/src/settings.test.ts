@@ -4,9 +4,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   decodeSettings,
-  protocolSettingsData,
   type SettingsDeployment,
   settingsRefFor,
+  storedSettingsData,
+  type VaultSettings,
 } from "./settings.js";
 
 // Offline: Settings script derivation and datum encoding are pure.
@@ -19,7 +20,30 @@ const DEPLOYMENT: SettingsDeployment = {
   applyDelay: 0,
 };
 
-describe("ProtocolSettings off-chain", () => {
+const SETTINGS: VaultSettings = {
+  depositsPaused: false,
+  adapters: [
+    {
+      adapterHash: "11".repeat(28),
+      stateNftPolicy: "22".repeat(28),
+      cap: 1_000_000_000n,
+    },
+  ],
+  windDown: false,
+  stakePool: "33".repeat(28),
+};
+
+const datumCbor = (current: VaultSettings, next: VaultSettings | null) =>
+  serializeData(
+    settingsDatumToData({
+      current: storedSettingsData(current),
+      next: next ? storedSettingsData(next) : null,
+      nextApply: next ? 1_700_000_000_000 : null,
+    }),
+    "Mesh",
+  );
+
+describe("Vault Settings off-chain", () => {
   it("derives the settings NFT and address from a deployment", () => {
     const ref = settingsRefFor(DEPLOYMENT, 0);
     expect(ref.policyId).toMatch(/^[0-9a-f]{56}$/);
@@ -34,38 +58,43 @@ describe("ProtocolSettings off-chain", () => {
     );
   });
 
-  it.each([true, false])("round-trips pause_protocol = %s through the datum", (paused) => {
-    const cbor = serializeData(
-      settingsDatumToData({
-        current: protocolSettingsData(paused),
-        next: protocolSettingsData(!paused),
-        nextApply: 1_700_000_000_000,
-      }),
-      "Mesh",
-    );
-    expect(decodeSettings(cbor).state).toEqual({
-      paused,
-      pending: { paused: !paused, applyAfter: 1_700_000_000_000 },
+  it("round-trips VaultSettings and a pending proposal", () => {
+    const next = { ...SETTINGS, depositsPaused: true, windDown: true, adapters: [] };
+    expect(decodeSettings(datumCbor(SETTINGS, next)).state).toEqual({
+      current: SETTINGS,
+      pending: { next, applyAfter: 1_700_000_000_000 },
     });
   });
 
   it("decodes a datum with no pending proposal", () => {
-    const cbor = serializeData(
-      settingsDatumToData({
-        current: protocolSettingsData(false),
-        next: null,
-        nextApply: null,
-      }),
-      "Mesh",
-    );
-    expect(decodeSettings(cbor).state).toEqual({ paused: false, pending: null });
+    expect(decodeSettings(datumCbor(SETTINGS, null)).state).toEqual({
+      current: SETTINGS,
+      pending: null,
+    });
   });
 
-  it("rejects a value that is not a ProtocolSettings record", () => {
+  it("wraps VaultSettings in a single-field record, as settings_typed requires", () => {
+    const stored = storedSettingsData(SETTINGS) as { alternative: number; fields: unknown[] };
+    expect(stored.alternative).toBe(0);
+    expect(stored.fields).toHaveLength(1);
+  });
+
+  // Shared fixture with on-chain `weir/types` test
+  // `stored_settings_cbor_matches_off_chain`. Update both together.
+  it("encodes StoredSettings exactly as the on-chain type", () => {
+    const value = { ...SETTINGS, depositsPaused: true };
+    expect(serializeData(storedSettingsData(value), "Mesh")).toBe(
+      "d8799fd8799fd87a809fd8799f581c11111111111111111111111111111111111111111111111111111111" +
+        "581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87980" +
+        "581c33333333333333333333333333333333333333333333333333333333ffff",
+    );
+  });
+
+  it("rejects a value that is not a StoredSettings record", () => {
     const cbor = serializeData(
       settingsDatumToData({ current: mConStr0([5]), next: null, nextApply: null }),
       "Mesh",
     );
-    expect(() => decodeSettings(cbor)).toThrow(/not a ProtocolSettings record/);
+    expect(() => decodeSettings(cbor)).toThrow(/Settings value/);
   });
 });
