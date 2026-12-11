@@ -67,11 +67,12 @@ fn test_params() -> VaultParams {
     junior_bonus_bps: 0,
     min_reserve_bps: 3_000,
     yield_script: #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    adapters: [],
     settings: None,
     maturity: 1_800_000_000_000,
-    min_request: 10_000_000,
     junior_notice: 0,
     max_validity_width: 600_000,
+    admit_delay: 300_000,
   }
 }
 

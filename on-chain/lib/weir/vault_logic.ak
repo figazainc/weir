@@ -9,14 +9,20 @@ use aiken/collection/dict
 use aiken/collection/list
 use aiken/collection/pairs
 use aiken/crypto.{ScriptHash}
-use aiken/interval
+use aiken/interval.{Finite, Interval}
 use cardano/address.{Address, Inline, Script}
 use cardano/assets.{Assets, PolicyId}
-use cardano/transaction.{InlineDatum, Input, Output, Transaction}
+use cardano/transaction.{
+  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
+}
 use weir/settings
 use weir/types.{
-  Create, Deposit, Junior, Senior, Tranche, VaultAction, VaultParams, VaultState,
-  bps_denominator, params_are_valid, share_token_name, state_token_name,
+  Admit, Create, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
+  QueueRoot, Request, Senior, Settle, Tranche, VaultAction, VaultParams,
+  VaultState, bps_denominator, is_payable_address, is_request_time,
+  params_are_valid, position, queue_end, queue_node_key, queue_node_name,
+  queue_root_name, queue_unlinked, share_token_name, sorts_before,
+  state_token_name,
 }
 
 /// Script hashes the vault logic is wired to. All are parameters of
@@ -47,33 +53,54 @@ pub fn logic_runs(tx: Transaction, own: ScriptHash) -> Bool {
 /// Check `action` against `tx`. Only Create may mint the state NFT;
 /// every other transition requires that no state NFT is minted or
 /// burned.
+///
+/// No transition may withdraw `vault_stake` rewards: they are vault
+/// yield, and only Harvest (not yet built) may credit them to the
+/// reserve. Otherwise any transaction builder could take them.
 pub fn validate(
   params: VaultParams,
   wiring: Wiring,
   action: VaultAction,
   tx: Transaction,
 ) -> Bool {
-  when action is {
-    Create -> create(params, wiring, tx)
-    Deposit { tranche } -> and {
-        mints(tx, wiring.state_policy) == [],
-        deposit(params, wiring, tranche, tx),
-      }
+  and {
+    !pairs.has_key(tx.withdrawals, Script(wiring.stake_script)),
+    when action is {
+      Create -> create(params, wiring, tx)
+      _ -> and {
+          mints(tx, wiring.state_policy) == [],
+          when action is {
+            Deposit { tranche } -> deposit(params, wiring, tranche, tx)
+            Request { tranche, seed } ->
+              request(params, wiring, tranche, seed, tx)
+            Admit { tranche } -> admit(wiring, tranche, tx)
+            Settle { tranche } -> settle(params, wiring, tranche, tx)
+            Create -> False
+          },
+        }
+    },
   }
 }
 
 // ## Create
 
-/// Mint the state NFT into a new state UTxO with initial values. A
-/// sponsor commitment is booked as locked junior shares, 1:1.
+/// Mint the state NFT into a new state UTxO with initial values, and
+/// the two queue roots, empty. A sponsor commitment is booked as locked
+/// junior shares, 1:1. Outputs, in order: state, senior root, junior
+/// root.
 pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
-  expect [output] = vault_outputs(tx, wiring)
+  expect [output, senior_root, junior_root] = vault_outputs(tx, wiring)
   let state = state_from_output(output, params, wiring)
   and {
     params_are_valid(params),
     vault_inputs(tx, wiring) == [],
     mints(tx, wiring.state_policy) == [Pair(state_token_name, 1)],
-    mints(tx, wiring.own) == [],
+    mints(tx, wiring.own) == [
+      Pair(queue_root_name(Senior), 1),
+      Pair(queue_root_name(Junior), 1),
+    ],
+    is_empty_root(senior_root, wiring, Senior),
+    is_empty_root(junior_root, wiring, Junior),
     state.senior_shares == 0,
     state.senior_value == 0,
     state.sponsor_locked >= 0,
@@ -81,6 +108,14 @@ pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     state.junior_value == state.sponsor_locked,
     state.deployed == [],
     !state.wound_down,
+    is_payable_address(state.sponsor),
+  }
+}
+
+fn is_empty_root(output: Output, wiring: Wiring, tranche: Tranche) -> Bool {
+  when element_from_output(output, wiring) is {
+    QueueRoot { tranche: t, next, .. } -> t == tranche && next == queue_end
+    _ -> False
   }
 }
 
@@ -132,6 +167,313 @@ fn deposits_open(
     !state.wound_down,
     interval.is_entirely_before(tx.validity_range, params.maturity),
   }
+}
+
+// ## Request
+
+/// Create an unlinked node of `tranche`, keyed by `seed`. Spends no
+/// `vault` UTxO and reads nothing, so no other transaction can block or
+/// invalidate it. Allowed while paused, after wind-down and after
+/// Settings `Close`.
+pub fn request(
+  params: VaultParams,
+  wiring: Wiring,
+  tranche: Tranche,
+  seed: OutputReference,
+  tx: Transaction,
+) -> Bool {
+  let key = queue_node_key(seed)
+  expect [node_output] = vault_outputs(tx, wiring)
+  expect QueueNode { key: node_key, entry, next } = element_from_output(
+    node_output,
+    wiring,
+  )
+  expect Some((lower, upper)) = finite_bounds(tx.validity_range)
+  and {
+    // Spending `seed` makes the key unique.
+    list.any(tx.inputs, fn(input) { input.output_reference == seed }),
+    vault_inputs(tx, wiring) == [],
+    node_key == key,
+    next == queue_unlinked,
+    entry.tranche == tranche,
+    // No minimum: any holder can exit. A zero-share entry would cost
+    // nothing in shares and only delay the queue.
+    entry.shares > 0,
+    // Not backdatable: the upper bound is never before the real time.
+    entry.inserted_at == upper,
+    is_request_time(upper),
+    upper - lower <= params.max_validity_width,
+    // An owner Settle cannot pay would block the queue for good: a
+    // malformed address fails at the ledger, and a `vault` payout
+    // would be a second vault output, which Settle rejects.
+    is_payable_address(entry.owner),
+    entry.owner.payment_credential != Script(wiring.own),
+    mints(tx, wiring.own) == [Pair(queue_node_name(key), 1)],
+  }
+}
+
+// ## Admit
+
+/// Link a run of unlinked nodes of `tranche` into its list right after
+/// one anchor: the root or a linked node. Positions must increase
+/// strictly from the anchor through the run to the anchor's old link,
+/// and every link written holds the exact position it points to, so
+/// the list stays sorted and every linked node stays reachable from
+/// the root. Reads nothing; allowed in any vault state.
+///
+/// Outputs, in order: the anchor, then the run in position order. Each
+/// continues its input (matched by token), changing only its link and
+/// optionally topping up its lovelace.
+pub fn admit(wiring: Wiring, tranche: Tranche, tx: Transaction) -> Bool {
+  let elements = list.map(
+    vault_inputs(tx, wiring),
+    fn(input) { element_from_input(input, wiring) },
+  )
+  // The anchor is the only input already in the list. An unlinked node
+  // can never anchor: linking after it would strand the run.
+  expect ([anchor], unlinked) = list.partition(
+    elements,
+    fn(element) { link_of(element) != queue_unlinked },
+  )
+  expect [anchor_output, ..run_outputs] = vault_outputs(tx, wiring)
+  let run = list.map(
+    run_outputs,
+    fn(output) {
+      expect QueueNode { key, .. } = element_from_output(output, wiring)
+      expect Some(node) = list.find(
+        unlinked,
+        fn(element) {
+          when element is {
+            QueueNode { key: k, .. } -> k == key
+            _ -> False
+          }
+        },
+      )
+      (node, output)
+    },
+  )
+  let positions = list.map(run, fn(pair) { position_of(pair.1st) })
+  expect [first, ..later] = positions
+  let old_link = link_of(anchor)
+  let new_links = list.concat(later, [old_link])
+  let bounded = when anchor is {
+    QueueRoot { .. } -> list.concat(positions, [old_link])
+    QueueNode { .. } ->
+      [position_of(anchor), ..list.concat(positions, [old_link])]
+  }
+  and {
+    tranche_of(anchor) == tranche,
+    // Strict order makes the matched inputs distinct; equal counts make
+    // the run exactly the unlinked inputs.
+    list.length(run) == list.length(unlinked),
+    list.all(run, fn(pair) { tranche_of(pair.1st) == tranche }),
+    strictly_increasing(bounded),
+    continues(anchor, anchor_output, first, wiring),
+    list.all(
+      list.zip(run, new_links),
+      fn(item) {
+        let ((node, output), link) = item
+        continues(node, output, link, wiring)
+      },
+    ),
+    mints(tx, wiring.own) == [],
+  }
+}
+
+fn strictly_increasing(links: List<QueueLink>) -> Bool {
+  when links is {
+    [a, b, ..rest] -> sorts_before(a, b) && strictly_increasing([b, ..rest])
+    _ -> True
+  }
+}
+
+// ## Settle
+
+/// Pay the first nodes of `tranche`'s queue in list order, each in full
+/// at the tranche's current price, from the reserve. Seniors first:
+/// juniors only while the senior queue is empty, shown by the senior
+/// root as a reference input. Every paid node is at least
+/// `admit_delay` old. Never reads Settings.
+///
+/// Inputs: the state, `tranche`'s root and the nodes paid. Outputs are
+/// positional: `outputs[0]` is the state, `outputs[1]` the root,
+/// `outputs[2 + i]` pays the i-th node, so one payout cannot satisfy
+/// two nodes.
+pub fn settle(
+  params: VaultParams,
+  wiring: Wiring,
+  tranche: Tranche,
+  tx: Transaction,
+) -> Bool {
+  let (state_inputs, queue_inputs) = list.partition(
+    vault_inputs(tx, wiring),
+    fn(input) {
+      assets.quantity_of(
+        input.output.value,
+        wiring.state_policy,
+        state_token_name,
+      ) == 1
+    },
+  )
+  expect [state_input] = state_inputs
+  let old = state_from_input(state_input, wiring)
+  let elements = list.map(
+    queue_inputs,
+    fn(input) { element_from_input(input, wiring) },
+  )
+  expect ([root], nodes) = list.partition(elements, is_root)
+  expect QueueRoot { tranche: root_tranche, next: first, .. } = root
+  expect [] != nodes
+  let (in_order, rest_link) = walk(first, nodes)
+  expect [state_output, root_output, ..payouts] = tx.outputs
+  let new = state_from_output(state_output, params, wiring)
+  let (shares, value) = tranche_book(old, tranche)
+  let notice_applies = tranche == Junior && !old.wound_down
+  expect Some((lower, _)) = finite_bounds(tx.validity_range)
+  let (shares, value, burned) = pay_in_order(
+    params,
+    tranche,
+    in_order,
+    payouts,
+    shares,
+    value,
+    0,
+    notice_applies,
+    lower,
+  )
+  and {
+    root_tranche == tranche,
+    when tranche is {
+      Senior -> True
+      Junior -> senior_queue_is_empty(tx, wiring)
+    },
+    vault_outputs(tx, wiring) == [state_output, root_output],
+    // The root continues, its link skipping the paid nodes.
+    continues(root, root_output, rest_link, wiring),
+    new == with_tranche(old, tranche, shares, value),
+    // Paying juniors only lowers junior's share of the total, so
+    // checking the final state covers every payout.
+    !notice_applies || junior_floor_holds(params, new),
+    mints(tx, wiring.own) == burns(tranche, in_order, burned),
+  }
+}
+
+/// Follow links from `link` through `nodes`, which must be exactly the
+/// next `length(nodes)` nodes of the list. Each link must hold the
+/// exact position of the node it reaches. Returns their entries in
+/// list order, with keys, and the link after the last one.
+fn walk(
+  link: QueueLink,
+  nodes: List<QueueElement>,
+) -> (List<(ByteArray, QueueEntry)>, QueueLink) {
+  when nodes is {
+    [] -> ([], link)
+    _ -> {
+      expect ([QueueNode { key, entry, next }], rest) = list.partition(
+        nodes,
+        fn(node) {
+          when node is {
+            QueueNode { key: k, .. } -> k == link.key
+            _ -> False
+          }
+        },
+      )
+      // Holds by construction (Admit writes exact positions); checked
+      // so a broken link can never pay the wrong node.
+      expect position(key, entry) == link
+      expect next != queue_unlinked
+      let (later, end) = walk(next, rest)
+      ([(key, entry), ..later], end)
+    }
+  }
+}
+
+/// True when a reference input shows the senior root with no nodes.
+fn senior_queue_is_empty(tx: Transaction, wiring: Wiring) -> Bool {
+  expect Some(input) = list.find(
+    tx.reference_inputs,
+    fn(input) {
+      assets.quantity_of(
+        input.output.value,
+        wiring.own,
+        queue_root_name(Senior),
+      ) == 1
+    },
+  )
+  when element_from_input(input, wiring) is {
+    QueueRoot { tranche: Senior, next, .. } -> next == queue_end
+    _ -> False
+  }
+}
+
+/// Check each entry's payout, age and junior notice period, updating
+/// the tranche's shares and value after each one. Returns the final
+/// shares, value and total shares burned.
+fn pay_in_order(
+  params: VaultParams,
+  tranche: Tranche,
+  entries: List<(ByteArray, QueueEntry)>,
+  payouts: List<Output>,
+  shares: Int,
+  value: Int,
+  burned: Int,
+  notice_applies: Bool,
+  lower: Int,
+) -> (Int, Int, Int) {
+  when entries is {
+    [] -> (shares, value, burned)
+    [(_, entry), ..rest] -> {
+      expect [payout, ..later] = payouts
+      let amount = payout_for(entry.shares, shares, value)
+      let owed = assets.from_lovelace(entry.min_utxo)
+        |> assets.add(params.asset.policy_id, params.asset.asset_name, amount)
+      expect and {
+          entry.tranche == tranche,
+          payout.address == entry.owner,
+          // At least the owed lovelace (the settler may add some, so a
+          // min-UTxO rise cannot make the head unpayable) and exactly
+          // the owed tokens.
+          assets.lovelace_of(payout.value) >= assets.lovelace_of(owed),
+          assets.without_lovelace(payout.value) == assets.without_lovelace(owed),
+          payout.datum == NoDatum,
+          payout.reference_script == None,
+          lower >= entry.inserted_at + params.admit_delay,
+          !notice_applies || lower >= entry.inserted_at + params.junior_notice,
+        }
+      pay_in_order(
+        params,
+        tranche,
+        rest,
+        later,
+        shares - entry.shares,
+        value - amount,
+        burned + entry.shares,
+        notice_applies,
+        lower,
+      )
+    }
+  }
+}
+
+/// The value paid for redeeming `redeemed` of a tranche's `shares`
+/// holding `value`: `floor(redeemed * value / shares)`.
+pub fn payout_for(redeemed: Int, shares: Int, value: Int) -> Int {
+  redeemed * value / shares
+}
+
+/// The exact burn of a Settle: the paid shares and each node's token,
+/// in ledger (ascending name) order.
+fn burns(
+  tranche: Tranche,
+  entries: List<(ByteArray, QueueEntry)>,
+  burned: Int,
+) -> Pairs<ByteArray, Int> {
+  let nodes = list.map(
+    entries,
+    fn(pair) { Pair(queue_node_name(pair.1st), -1) },
+  )
+  dict.from_pairs([Pair(share_token_name(tranche), -burned), ..nodes])
+    |> dict.to_pairs
 }
 
 // ## Accounting
@@ -254,6 +596,125 @@ fn state_from_output(
       output.value == state_value(params, wiring, state),
     }
   state
+}
+
+/// Both bounds of a validity range, if finite.
+fn finite_bounds(range: Interval) -> Option<(Int, Int)> {
+  when (range.lower_bound.bound_type, range.upper_bound.bound_type) is {
+    (Finite(lower), Finite(upper)) -> Some((lower, upper))
+    _ -> None
+  }
+}
+
+/// The exact value of a queue UTxO.
+fn element_value(wiring: Wiring, element: QueueElement) -> Assets {
+  when element is {
+    QueueRoot { tranche, min_utxo, .. } ->
+      assets.from_lovelace(min_utxo)
+        |> assets.add(wiring.own, queue_root_name(tranche), 1)
+    QueueNode { key, entry, .. } ->
+      assets.from_lovelace(entry.min_utxo)
+        |> assets.add(wiring.own, share_token_name(entry.tranche), entry.shares)
+        |> assets.add(wiring.own, queue_node_name(key), 1)
+  }
+}
+
+/// A new queue output's element, after checking its address, value and
+/// script exactly.
+fn element_from_output(output: Output, wiring: Wiring) -> QueueElement {
+  expect InlineDatum(data) = output.datum
+  expect element: QueueElement = data
+  expect and {
+      output.address == vault_address(wiring),
+      output.reference_script == None,
+      output.value == element_value(wiring, element),
+    }
+  element
+}
+
+/// A queue input's element. It holds its own root or node token, which
+/// only Create and Request mint, into outputs checked by
+/// `element_from_output`, and every continuation (`continues`) keeps the
+/// datum but the link and a raised `min_utxo`. So the datum is
+/// authentic.
+fn element_from_input(input: Input, wiring: Wiring) -> QueueElement {
+  expect InlineDatum(data) = input.output.datum
+  expect element: QueueElement = data
+  let token = when element is {
+    QueueRoot { tranche, .. } -> queue_root_name(tranche)
+    QueueNode { key, .. } -> queue_node_name(key)
+  }
+  expect assets.quantity_of(input.output.value, wiring.own, token) == 1
+  element
+}
+
+fn is_root(element: QueueElement) -> Bool {
+  when element is {
+    QueueRoot { .. } -> True
+    QueueNode { .. } -> False
+  }
+}
+
+fn tranche_of(element: QueueElement) -> Tranche {
+  when element is {
+    QueueRoot { tranche, .. } -> tranche
+    QueueNode { entry, .. } -> entry.tranche
+  }
+}
+
+fn link_of(element: QueueElement) -> QueueLink {
+  when element is {
+    QueueRoot { next, .. } -> next
+    QueueNode { next, .. } -> next
+  }
+}
+
+fn with_link(element: QueueElement, link: QueueLink) -> QueueElement {
+  when element is {
+    QueueRoot { tranche, min_utxo, .. } ->
+      QueueRoot { tranche, min_utxo, next: link }
+    QueueNode { key, entry, .. } -> QueueNode { key, entry, next: link }
+  }
+}
+
+/// A node's position. The root has none: it sorts before every node.
+fn position_of(element: QueueElement) -> QueueLink {
+  expect QueueNode { key, entry, .. } = element
+  position(key, entry)
+}
+
+fn min_utxo_of(element: QueueElement) -> Int {
+  when element is {
+    QueueRoot { min_utxo, .. } -> min_utxo
+    QueueNode { entry, .. } -> entry.min_utxo
+  }
+}
+
+fn with_min_utxo(element: QueueElement, min_utxo: Int) -> QueueElement {
+  when element is {
+    QueueRoot { tranche, next, .. } -> QueueRoot { tranche, min_utxo, next }
+    QueueNode { key, entry, next } ->
+      QueueNode { key, entry: QueueEntry { ..entry, min_utxo }, next }
+  }
+}
+
+/// True when `output` continues queue element `old` with link `link`:
+/// at the vault address, the datum unchanged except the link and
+/// `min_utxo`, which may only rise (a lovelace top-up, spec *Queue UTxO
+/// top-up*). `element_from_output` checks the value is exact for the
+/// new datum, so the top-up is lovelace only and stays the element's.
+fn continues(
+  old: QueueElement,
+  output: Output,
+  link: QueueLink,
+  wiring: Wiring,
+) -> Bool {
+  let new = element_from_output(output, wiring)
+  let min_utxo = min_utxo_of(new)
+  and {
+    min_utxo >= min_utxo_of(old),
+    new == with_link(with_min_utxo(old, min_utxo), link),
+  }
 }
 
 fn book_is_sane(state: VaultState) -> Bool {

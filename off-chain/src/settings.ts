@@ -68,13 +68,15 @@ export async function findSettingsUtxo(
   return utxos.find((u) => u.output.plutusData !== undefined);
 }
 
-/** One allow-listed lending adapter. Mirrors on-chain `AdapterEntry`. */
-export type AdapterEntry = {
+/**
+ * An adapter the admin enabled, with the admin's cap. Mirrors on-chain
+ * `AdapterLimit`. Usable only if also in the vault's `adapters` parameter,
+ * at the lower cap.
+ */
+export type AdapterLimit = {
   /** The adapter's withdraw-0 script hash (hex). */
   adapterHash: string;
-  /** Policy of the NFT that authenticates the protocol's state UTxO (hex). */
-  stateNftPolicy: string;
-  /** Most principal the vault may hold at this adapter. */
+  /** Admin cap on principal at this adapter. */
   cap: bigint;
 };
 
@@ -82,7 +84,8 @@ export type AdapterEntry = {
 export type VaultSettings = {
   /** Blocks deposits and deployments only. Never blocks exits. */
   depositsPaused: boolean;
-  adapters: AdapterEntry[];
+  /** Narrows the vault's `adapters` parameter; never widens it. */
+  adapters: AdapterLimit[];
   /** Latched by the vault when first seen. Irreversible. */
   windDown: boolean;
   /** Stake pool id (hex). */
@@ -166,7 +169,7 @@ const boolData = (value: boolean): Data => (value ? mConStr1([]) : mConStr0([]))
  */
 export function storedSettingsData(settings: VaultSettings): Data {
   const adapters = settings.adapters.map((a) =>
-    mConStr0([a.adapterHash, a.stateNftPolicy, a.cap]),
+    mConStr0([a.adapterHash, a.cap]),
   );
   const vault = mConStr0([
     boolData(settings.depositsPaused),
@@ -231,12 +234,8 @@ function decodeStoredSettings(value: PlutusJson | undefined): VaultSettings {
   return {
     depositsPaused: expectBool(paused),
     adapters: adapters.list.map((entry) => {
-      const [hash, policy, cap] = expectConstr(entry, 0, 3);
-      return {
-        adapterHash: expectBytes(hash),
-        stateNftPolicy: expectBytes(policy),
-        cap: expectInt(cap),
-      };
+      const [hash, cap] = expectConstr(entry, 0, 2);
+      return { adapterHash: expectBytes(hash), cap: expectInt(cap) };
     }),
     windDown: expectBool(windDown),
     stakePool: expectBytes(stakePool),

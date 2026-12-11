@@ -1,17 +1,35 @@
-import { MeshWallet, serializeData } from "@meshsdk/core";
+import {
+  MeshWallet,
+  pubKeyAddress,
+  serializeAddressObj,
+  serializeData,
+} from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import { bundledBlueprint } from "./blueprint.js";
 import {
+  decodeQueueElement,
   decodeVaultState,
   juniorFloorHolds,
   LOVELACE,
+  type QueueElement,
+  queueElementData,
+  queueNodeKey,
+  queueNodeName,
+  queueRootName,
+  QUEUE_END,
+  QUEUE_UNLINKED,
+  sortsBefore,
   sharesForDeposit,
   type VaultParams,
+  vaultParamsData,
   vaultScripts,
   type VaultState,
   vaultStateData,
 } from "./vault.js";
+
+const NODE_CBOR =
+  "d87a9f581cf3ec419886a5f7fe3cfd7ccf5c334bdb464a11d57b559ae14922e590d8799fd8799fd8799f581c99999999999999999999999999999999999999999999999999999999ffd87a80ffd879801a0bebc2001b0000018bcfe652601a001e8480ffd8799f1b0000018bcfe73cc0581ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1ffff";
 
 // Offline: script wiring, accounting and datum encoding are pure.
 const PARAMS: VaultParams = {
@@ -20,11 +38,12 @@ const PARAMS: VaultParams = {
   juniorBonusBps: 2_000n,
   minReserveBps: 3_000n,
   yieldScript: "ff".repeat(28),
+  adapters: [],
   settings: null,
   maturity: 1_800_000_000_000n,
-  minRequest: 10_000_000n,
   juniorNotice: 604_800_000n,
   maxValidityWidth: 600_000n,
+  admitDelay: 300_000n,
 };
 
 const SPONSOR = new MeshWallet({
@@ -72,6 +91,84 @@ describe("vault off-chain", () => {
     expect(decodeVaultState(cbor, 0)).toEqual(state);
   });
 
+  it("round-trips queue roots and nodes", async () => {
+    const elements: QueueElement[] = [
+      { kind: "root", tranche: "senior", minUtxo: 2_000_000n, next: QUEUE_END },
+      {
+        kind: "root",
+        tranche: "junior",
+        minUtxo: 2_000_000n,
+        next: { at: 1_700_000_000_000n, key: "a1".repeat(28) },
+      },
+      {
+        kind: "node",
+        key: "b2".repeat(28),
+        entry: {
+          owner: await SPONSOR,
+          tranche: "junior",
+          shares: 50n,
+          insertedAt: 1_700_000_000_000n,
+          minUtxo: 2_000_000n,
+        },
+        next: QUEUE_UNLINKED,
+      },
+    ];
+    for (const e of elements) {
+      expect(
+        decodeQueueElement(serializeData(queueElementData(e), "Mesh"), 0),
+      ).toEqual(e);
+    }
+  });
+
+  // Shared fixtures with on-chain `weir/types` (queue_names_match_off_chain,
+  // queue_node_cbor_matches_off_chain).
+  it("names and encodes queue elements like the validator", () => {
+    expect(queueRootName("junior")).toBe("726f6f7401");
+    const key = queueNodeKey({
+      txHash: "00".repeat(31) + "01",
+      outputIndex: 258,
+    });
+    expect(key).toBe(
+      "f3ec419886a5f7fe3cfd7ccf5c334bdb464a11d57b559ae14922e590",
+    );
+    expect(queueNodeName(key)).toHaveLength(64);
+    const node: QueueElement = {
+      kind: "node",
+      key,
+      entry: {
+        owner: serializeAddressObj(pubKeyAddress("99".repeat(28)), 0),
+        tranche: "senior",
+        shares: 200_000_000n,
+        insertedAt: 1_700_000_060_000n,
+        minUtxo: 2_000_000n,
+      },
+      next: { at: 1_700_000_120_000n, key: "a1".repeat(28) },
+    };
+    expect(serializeData(queueElementData(node), "Mesh")).toBe(NODE_CBOR);
+  });
+
+  // Shared fixture with on-chain `vault_params_cbor_matches_off_chain`.
+  it("encodes VaultParams like the validator", () => {
+    const params: VaultParams = {
+      ...PARAMS,
+      yieldScript: "00".repeat(28),
+      adapters: [{ adapterHash: "11".repeat(28), stateNftPolicy: "22".repeat(28), cap: 1_000_000_000n }],
+    };
+    expect(serializeData(vaultParamsData(params), "Mesh")).toBe(
+      "d8799fd8799f4040ff1907d01907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff",
+    );
+  });
+
+  it("sorts positions like the validator", () => {
+    const a = { at: 1_700_000_000_000n, key: "01".repeat(28) };
+    const b = { at: 1_700_000_000_000n, key: "02".repeat(28) };
+    expect(sortsBefore(a, b)).toBe(true);
+    expect(sortsBefore(b, a)).toBe(false);
+    expect(
+      sortsBefore({ at: 2n ** 64n - 2n, key: "ff".repeat(28) }, QUEUE_END),
+    ).toBe(true);
+  });
+
   it.runIf(bundledBlueprint !== null)("wires the three scripts", () => {
     const scripts = vaultScripts(
       bundledBlueprint!,
@@ -82,7 +179,9 @@ describe("vault off-chain", () => {
       },
       0,
     );
-    expect(new Set([scripts.statePolicy, scripts.stakeHash, scripts.vaultHash]).size).toBe(3);
+    expect(
+      new Set([scripts.statePolicy, scripts.stakeHash, scripts.vaultHash]).size,
+    ).toBe(3);
     expect(scripts.address).toMatch(/^addr_test1/);
   });
 });

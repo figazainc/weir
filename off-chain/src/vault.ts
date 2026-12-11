@@ -6,6 +6,9 @@ import {
   type IFetcher,
   mConStr0,
   mConStr1,
+  mConStr2,
+  mConStr,
+  mConStr3,
   minCoin,
   mint,
   networkConfig,
@@ -24,14 +27,25 @@ import {
   validity,
   withdrawal,
 } from "@meshsdk/core";
+import { blake2b, HexBlob } from "@meshsdk/core-cst";
 import {
   addressToData,
   outputRefToData,
   registerWithdrawalScript,
+  slotStart,
 } from "@contracts-library/meshjs";
 
-import { type Blueprint, findValidator, LANGUAGE_VERSION } from "./blueprint.js";
-import { chainTime, findSettingsUtxo, type SettingsInput, type SettingsRef } from "./settings.js";
+import {
+  type Blueprint,
+  findValidator,
+  LANGUAGE_VERSION,
+} from "./blueprint.js";
+import {
+  chainTime,
+  findSettingsUtxo,
+  type SettingsInput,
+  type SettingsRef,
+} from "./settings.js";
 
 // Off-chain side of the vault scripts (spec/vault.md, *Script wiring*,
 // *Create*, *Deposit*). Field order of every Data encoding must match
@@ -53,12 +67,25 @@ export type VaultParams = {
   juniorBonusBps: bigint;
   minReserveBps: bigint;
   yieldScript: string;
+  /** The only adapters the vault may ever use. Settings can only narrow. */
+  adapters: AdapterEntry[];
   /** The Settings NFT, or null for a vault with no admin. */
   settings: AssetId | null;
   maturity: bigint;
-  minRequest: bigint;
   juniorNotice: bigint;
+  /** Minimum age (ms) of a node before Settle may pay it. */
+  admitDelay: bigint;
   maxValidityWidth: bigint;
+};
+
+/** One lending adapter a vault may use. Mirrors on-chain `AdapterEntry`. */
+export type AdapterEntry = {
+  /** The adapter's withdraw-0 script hash (hex). */
+  adapterHash: string;
+  /** Policy of the NFT that authenticates the protocol's state UTxO (hex). */
+  stateNftPolicy: string;
+  /** Most principal the vault may hold at this adapter. */
+  cap: bigint;
 };
 
 /** Everything that fixes a vault's script hashes. */
@@ -69,6 +96,53 @@ export type VaultConfig = {
   /** Initial pool for the reserve's stake (hex pool id). */
   stakePool: string;
 };
+
+/** On-chain `QueueEntry`: what a node pays out. */
+export type QueueEntry = {
+  /** Bech32 payout address. */
+  owner: string;
+  tranche: Tranche;
+  shares: bigint;
+  insertedAt: bigint;
+  minUtxo: bigint;
+};
+
+/**
+ * A node's position `(at, key)`, and as a link the position of the next
+ * node. `at` is in [2^32, 2^64) and `key` is 28 bytes, so every link has
+ * the same encoded size (on-chain `QueueLink`).
+ */
+export type QueueLink = { at: bigint; key: string };
+
+/** The tail's link (on-chain `queue_end`). Sorts after every position. */
+export const QUEUE_END: QueueLink = {
+  at: 2n ** 64n - 1n,
+  key: "ff".repeat(28),
+};
+
+/** The link of a node not yet admitted (on-chain `queue_unlinked`). */
+export const QUEUE_UNLINKED: QueueLink = {
+  at: 2n ** 32n,
+  key: "00".repeat(28),
+};
+
+export const sameLink = (a: QueueLink, b: QueueLink): boolean =>
+  a.at === b.at && a.key === b.key;
+
+/** `a < b` by `(at, key)`, like on-chain `sorts_before`. */
+export const sortsBefore = (a: QueueLink, b: QueueLink): boolean =>
+  a.at === b.at ? a.key < b.key : a.at < b.at;
+
+/** The position of node `key` holding `entry`. */
+export const positionOf = (key: string, entry: QueueEntry): QueueLink => ({
+  at: entry.insertedAt,
+  key,
+});
+
+/** On-chain `QueueElement`: a queue's root, or one of its nodes. */
+export type QueueElement =
+  | { kind: "root"; tranche: Tranche; minUtxo: bigint; next: QueueLink }
+  | { kind: "node"; key: string; entry: QueueEntry; next: QueueLink };
 
 /** On-chain `VaultState`. `deployed` stays empty until deployments exist. */
 export type VaultState = {
@@ -94,7 +168,8 @@ export const SHARE_TOKEN: Record<Tranche, string> = {
 
 // ## Data encodings
 
-const boolData = (value: boolean): Data => (value ? mConStr1([]) : mConStr0([]));
+const boolData = (value: boolean): Data =>
+  value ? mConStr1([]) : mConStr0([]);
 const assetData = (a: AssetId): Data => mConStr0([a.policyId, a.assetName]);
 const optionData = <T>(value: T | null, wrap: (v: T) => Data): Data =>
   value === null ? mConStr1([]) : mConStr0([wrap(value)]);
@@ -106,10 +181,11 @@ export function vaultParamsData(p: VaultParams): Data {
     p.juniorBonusBps,
     p.minReserveBps,
     p.yieldScript,
+    p.adapters.map((a) => mConStr0([a.adapterHash, a.stateNftPolicy, a.cap])),
     optionData(p.settings, assetData),
     p.maturity,
-    p.minRequest,
     p.juniorNotice,
+    p.admitDelay,
     p.maxValidityWidth,
   ]);
 }
@@ -128,11 +204,50 @@ export function vaultStateData(s: VaultState): Data {
   ]);
 }
 
-const trancheData = (t: Tranche): Data => (t === "senior" ? mConStr0([]) : mConStr1([]));
+export function queueEntryData(e: QueueEntry): Data {
+  return mConStr0([
+    addressToData(e.owner),
+    trancheData(e.tranche),
+    e.shares,
+    e.insertedAt,
+    e.minUtxo,
+  ]);
+}
+
+const linkData = (l: QueueLink): Data => mConStr0([l.at, l.key]);
+
+export function queueElementData(e: QueueElement): Data {
+  return e.kind === "root"
+    ? mConStr0([trancheData(e.tranche), e.minUtxo, linkData(e.next)])
+    : mConStr1([e.key, queueEntryData(e.entry), linkData(e.next)]);
+}
+
+/** Root token name: `root` and a tranche byte. */
+export function queueRootName(tranche: Tranche): string {
+  return stringToHex("root") + (tranche === "senior" ? "00" : "01");
+}
+
+/** Node token name: `node` and the 28-byte key. */
+export function queueNodeName(key: string): string {
+  return stringToHex("node") + key;
+}
+
+/** Key of a node created by a Request that spends `seed`. */
+export function queueNodeKey(seed: OutRef): string {
+  const index = seed.outputIndex.toString(16).padStart(4, "0");
+  return blake2b.hash(HexBlob(seed.txHash + index), 28);
+}
+
+const trancheData = (t: Tranche): Data =>
+  t === "senior" ? mConStr0([]) : mConStr1([]);
 
 /** `VaultAction` redeemers of the `vault` withdraw handler. */
 export const createAction = (): Data => mConStr0([]);
 export const depositAction = (t: Tranche): Data => mConStr1([trancheData(t)]);
+export const requestAction = (t: Tranche, seed: OutRef): Data =>
+  mConStr2([trancheData(t), outputRefToData(seed)]);
+export const admitAction = (t: Tranche): Data => mConStr3([trancheData(t)]);
+export const settleAction = (t: Tranche): Data => mConStr(4, [trancheData(t)]);
 
 const VOID = mConStr0([]);
 
@@ -153,8 +268,16 @@ export type VaultScripts = {
   address: string;
 };
 
-function applied(blueprint: Blueprint, title: string, params: Data[]): PlutusScript {
-  const code = applyParamsToScript(findValidator(blueprint, title), params, "Mesh");
+function applied(
+  blueprint: Blueprint,
+  title: string,
+  params: Data[],
+): PlutusScript {
+  const code = applyParamsToScript(
+    findValidator(blueprint, title),
+    params,
+    "Mesh",
+  );
   return { code, version: LANGUAGE_VERSION };
 }
 
@@ -163,7 +286,9 @@ export function vaultScripts(
   config: VaultConfig,
   networkId: number,
 ): VaultScripts {
-  const state = applied(blueprint, "vault_state.mint", [outputRefToData(config.seed)]);
+  const state = applied(blueprint, "vault_state.mint", [
+    outputRefToData(config.seed),
+  ]);
   const statePolicy = resolveScriptHash(state.code, state.version);
   const stake = applied(blueprint, "vault_stake.withdraw", [
     statePolicy,
@@ -184,7 +309,11 @@ export function vaultScripts(
 // ## Accounting (mirrors on-chain `weir/vault_logic`)
 
 /** `floor(amount * shares / value)`; `amount` for an empty tranche; null if unpriced. */
-export function sharesForDeposit(amount: bigint, shares: bigint, value: bigint): bigint | null {
+export function sharesForDeposit(
+  amount: bigint,
+  shares: bigint,
+  value: bigint,
+): bigint | null {
   if (shares === 0n && value === 0n) return amount;
   if (shares > 0n && value > 0n) return (amount * shares) / value;
   return null;
@@ -197,7 +326,10 @@ export function reserveOf(s: VaultState): bigint {
 }
 
 export function juniorFloorHolds(params: VaultParams, s: VaultState): boolean {
-  return s.juniorValue * 10_000n >= params.minJuniorBps * (s.seniorValue + s.juniorValue);
+  return (
+    s.juniorValue * 10_000n >=
+    params.minJuniorBps * (s.seniorValue + s.juniorValue)
+  );
 }
 
 // ## Transactions
@@ -210,11 +342,16 @@ function stateValue(scripts: VaultScripts, params: VaultParams, s: VaultState) {
     [scripts.statePolicy + STATE_TOKEN]: 1n,
   };
   if (params.asset.policyId === "") value.lovelace = s.minUtxo + reserve;
-  else if (reserve > 0n) value[params.asset.policyId + params.asset.assetName] = reserve;
+  else if (reserve > 0n)
+    value[params.asset.policyId + params.asset.assetName] = reserve;
   return value;
 }
 
-function stateOutput(scripts: VaultScripts, params: VaultParams, s: VaultState) {
+function stateOutput(
+  scripts: VaultScripts,
+  params: VaultParams,
+  s: VaultState,
+) {
   return output({
     label: "state",
     address: scripts.address,
@@ -225,7 +362,11 @@ function stateOutput(scripts: VaultScripts, params: VaultParams, s: VaultState) 
 
 /** Run the `vault` withdraw handler with `action`. */
 const vaultLogic = (scripts: VaultScripts, action: Data) =>
-  withdrawal.plutus({ script: scripts.vault, redeemer: { data: action }, amount: 0n });
+  withdrawal.plutus({
+    script: scripts.vault,
+    redeemer: { data: action },
+    amount: 0n,
+  });
 
 /**
  * Register the `vault` withdraw-0 credential. Must land before Create,
@@ -235,8 +376,13 @@ export async function registerVault(
   input: SettingsInput,
   scripts: VaultScripts,
 ): Promise<BuiltTx> {
-  const builder = new TxBuilder({ network: input.network, provider: input.provider });
-  return builder.build([registerWithdrawalScript(scripts.vault)], { payer: input.wallet });
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  return builder.build([registerWithdrawalScript(scripts.vault)], {
+    payer: input.wallet,
+  });
 }
 
 /**
@@ -249,19 +395,15 @@ async function sponsorMinUtxo(
   params: VaultParams,
   state: VaultState,
 ): Promise<bigint> {
-  const protocol = await fetcher.fetchProtocolParameters(Number.NaN); // NaN = latest
-  let minUtxo = 0n;
-  for (let i = 0; i < 4; i++) {
-    const required = minCoin(stateOutput(scripts, params, { ...state, minUtxo }), protocol);
-    if (required === minUtxo) return minUtxo;
-    minUtxo = required;
-  }
-  return minUtxo;
+  return fixedPointMinUtxo(fetcher, (minUtxo) =>
+    stateOutput(scripts, params, { ...state, minUtxo }),
+  );
 }
 
 /**
  * Build Create: spend `config.seed`, mint the state NFT and lock
- * `sponsorLock` of the vault asset as booked junior shares.
+ * `sponsorLock` of the vault asset as booked junior shares; mint the
+ * two empty queue roots. The sponsor funds every min-UTxO.
  */
 export async function createVault(
   input: SettingsInput & {
@@ -272,8 +414,11 @@ export async function createVault(
   },
 ): Promise<BuiltTx> {
   const { scripts, config } = input;
-  const seed = (await input.provider.fetchUTxOs(config.seed.txHash, config.seed.outputIndex))[0];
-  if (seed === undefined) throw new Error("Seed UTxO not found (already spent?)");
+  const seed = (
+    await input.provider.fetchUTxOs(config.seed.txHash, config.seed.outputIndex)
+  )[0];
+  if (seed === undefined)
+    throw new Error("Seed UTxO not found (already spent?)");
   const draft: VaultState = {
     seniorShares: 0n,
     juniorShares: input.sponsorLock,
@@ -285,8 +430,20 @@ export async function createVault(
     minUtxo: 0n,
     woundDown: false,
   };
-  const minUtxo = await sponsorMinUtxo(input.provider, scripts, config.params, draft);
+  const minUtxo = await sponsorMinUtxo(
+    input.provider,
+    scripts,
+    config.params,
+    draft,
+  );
   const state = { ...draft, minUtxo };
+  const root = async (tranche: Tranche): Promise<QueueElement> => {
+    const empty = { kind: "root", tranche, next: QUEUE_END } as const;
+    const m = await fixedPointMinUtxo(input.provider, (minUtxo) =>
+      queueOutput(scripts, { ...empty, minUtxo }),
+    );
+    return { ...empty, minUtxo: m };
+  };
   const parts: PartEntry[] = [
     spend.pubKey({ utxo: toMeshUtxo(seed) }),
     mint.plutus({
@@ -294,10 +451,21 @@ export async function createVault(
       redeemer: { data: VOID },
       assets: { [STATE_TOKEN]: 1n },
     }),
+    mint.plutus({
+      script: scripts.vault,
+      redeemer: { data: VOID },
+      assets: { [queueRootName("senior")]: 1n, [queueRootName("junior")]: 1n },
+    }),
     vaultLogic(scripts, createAction()),
+    // Positional: state, senior root, junior root.
     stateOutput(scripts, config.params, state),
+    queueOutput(scripts, await root("senior")),
+    queueOutput(scripts, await root("junior")),
   ];
-  const builder = new TxBuilder({ network: input.network, provider: input.provider });
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
   return builder.build(parts, { payer: input.wallet });
 }
 
@@ -307,7 +475,10 @@ export async function readVault(
   scripts: VaultScripts,
   networkId: number,
 ): Promise<{ utxo: UTxO; state: VaultState } | undefined> {
-  const utxos = await fetcher.fetchAddressUTxOs(scripts.address, scripts.statePolicy + STATE_TOKEN);
+  const utxos = await fetcher.fetchAddressUTxOs(
+    scripts.address,
+    scripts.statePolicy + STATE_TOKEN,
+  );
   const utxo = utxos[0];
   if (utxo?.output.plutusData === undefined) return undefined;
   return { utxo, state: decodeVaultState(utxo.output.plutusData, networkId) };
@@ -337,9 +508,12 @@ export async function depositToVault(
   if (current === undefined) throw new Error("Vault state UTxO not found");
   const old = current.state;
   const [shares, value] =
-    tranche === "senior" ? [old.seniorShares, old.seniorValue] : [old.juniorShares, old.juniorValue];
+    tranche === "senior"
+      ? [old.seniorShares, old.seniorValue]
+      : [old.juniorShares, old.juniorValue];
   const minted = sharesForDeposit(amount, shares, value);
-  if (minted === null || minted <= 0n) throw new Error("Deposit mints no shares");
+  if (minted === null || minted <= 0n)
+    throw new Error("Deposit mints no shares");
   const next: VaultState =
     tranche === "senior"
       ? { ...old, seniorShares: shares + minted, seniorValue: value + amount }
@@ -349,12 +523,17 @@ export async function depositToVault(
   const until = Math.min(from + DEPOSIT_TTL_MS, Number(params.maturity) - 1);
   let settingsUtxo: UTxO | undefined;
   if (params.settings !== null) {
-    if (input.settings === undefined) throw new Error("This vault needs its Settings ref");
+    if (input.settings === undefined)
+      throw new Error("This vault needs its Settings ref");
     settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
     if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
   }
   const parts: PartEntry[] = [
-    spend.plutus({ utxo: current.utxo, script: scripts.vault, redeemer: { data: VOID } }),
+    spend.plutus({
+      utxo: current.utxo,
+      script: scripts.vault,
+      redeemer: { data: VOID },
+    }),
     mint.plutus({
       script: scripts.vault,
       redeemer: { data: VOID },
@@ -365,9 +544,432 @@ export async function depositToVault(
     settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
     validity({ from, until }),
   ];
-  const builder = new TxBuilder({ network: input.network, provider: input.provider });
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, shares: minted };
+}
+
+// ## Queue
+
+/** The lovelace an output needs: the ledger minimum for `make(minUtxo)`. */
+async function fixedPointMinUtxo(
+  fetcher: IFetcher,
+  make: (minUtxo: bigint) => ReturnType<typeof output>,
+): Promise<bigint> {
+  const protocol = await fetcher.fetchProtocolParameters(Number.NaN); // NaN = latest
+  // `minCoin` ignores the draft's own lovelace, but Mesh refuses a part
+  // holding 0, so the search starts at 1.
+  let minUtxo = 1n;
+  for (let i = 0; i < 4; i++) {
+    const required = minCoin(make(minUtxo), protocol);
+    if (required <= minUtxo) return minUtxo;
+    minUtxo = required;
+  }
+  return minUtxo;
+}
+
+/** A queue UTxO's exact value. */
+function queueValue(
+  scripts: VaultScripts,
+  e: QueueElement,
+): Record<string, bigint> {
+  return e.kind === "root"
+    ? {
+        lovelace: e.minUtxo,
+        [scripts.vaultHash + queueRootName(e.tranche)]: 1n,
+      }
+    : {
+        lovelace: e.entry.minUtxo,
+        [scripts.vaultHash + SHARE_TOKEN[e.entry.tranche]]: e.entry.shares,
+        [scripts.vaultHash + queueNodeName(e.key)]: 1n,
+      };
+}
+
+function queueOutput(scripts: VaultScripts, e: QueueElement) {
+  return output({
+    label: e.kind,
+    address: scripts.address,
+    value: queueValue(scripts, e),
+    datum: { type: "inline", data: queueElementData(e) },
+  });
+}
+
+/** One queue UTxO and its element. */
+export type QueueItem = { utxo: UTxO; element: QueueElement };
+
+type QueueNodeItem = {
+  utxo: UTxO;
+  key: string;
+  entry: QueueEntry;
+  next: QueueLink;
+};
+
+/** `tranche`'s queue: the root, its linked nodes in list order, and its unlinked nodes. */
+export type QueueView = {
+  root: QueueItem;
+  linked: QueueNodeItem[];
+  /** Nodes awaiting Admit, sorted by position. */
+  unlinked: QueueNodeItem[];
+};
+
+function asNode({ utxo, element }: QueueItem): QueueNodeItem {
+  if (element.kind !== "node") throw new Error("Queue: a root inside the list");
+  return { utxo, key: element.key, entry: element.entry, next: element.next };
+}
+
+const nodePosition = (n: QueueNodeItem): QueueLink =>
+  positionOf(n.key, n.entry);
+
+/**
+ * Read `tranche`'s queue. Reads every UTxO at the vault address once and
+ * keeps only those holding their own root or node token, so stray UTxOs
+ * there are ignored.
+ */
+export async function readQueue(
+  fetcher: IFetcher,
+  scripts: VaultScripts,
+  tranche: Tranche,
+  networkId: number,
+): Promise<QueueView> {
+  let root: QueueItem | undefined;
+  const nodes = new Map<string, QueueItem>();
+  for (const utxo of await fetcher.fetchAddressUTxOs(scripts.address)) {
+    if (utxo.output.plutusData === undefined) continue;
+    let element: QueueElement;
+    try {
+      element = decodeQueueElement(utxo.output.plutusData, networkId);
+    } catch {
+      continue; // The state UTxO, or a stray datum.
+    }
+    const token =
+      element.kind === "root"
+        ? queueRootName(element.tranche)
+        : queueNodeName(element.key);
+    const unit = scripts.vaultHash + token;
+    if (!utxo.output.amount.some((a) => a.unit === unit && a.quantity === "1"))
+      continue;
+    if (element.kind === "root") {
+      if (element.tranche === tranche) root = { utxo, element };
+    } else if (element.entry.tranche === tranche) {
+      nodes.set(element.key, { utxo, element });
+    }
+  }
+  if (root === undefined) throw new Error(`No ${tranche} queue root`);
+  const linked: QueueNodeItem[] = [];
+  for (let link = root.element.next; !sameLink(link, QUEUE_END);) {
+    const item = nodes.get(link.key);
+    if (item === undefined) throw new Error(`Queue node ${link.key} not found`);
+    const node = asNode(item);
+    linked.push(node);
+    link = node.next;
+  }
+  const unlinked = [...nodes.values()]
+    .map(asNode)
+    .filter((n) => sameLink(n.next, QUEUE_UNLINKED))
+    .sort((a, b) => (sortsBefore(nodePosition(a), nodePosition(b)) ? -1 : 1));
+  return { root, linked, unlinked };
+}
+
+/**
+ * The output continuing queue element `e` with link `next`, topped up
+ * with lovelace if the ledger minimum has risen past its `min_utxo`
+ * (spec *Queue UTxO top-up*). Returns the continued element too.
+ */
+async function continuedOutput(
+  fetcher: IFetcher,
+  scripts: VaultScripts,
+  e: QueueElement,
+  next: QueueLink,
+) {
+  const linked: QueueElement = { ...e, next };
+  const withMin = (m: bigint): QueueElement =>
+    linked.kind === "root"
+      ? { ...linked, minUtxo: m }
+      : { ...linked, entry: { ...linked.entry, minUtxo: m } };
+  const current =
+    linked.kind === "root" ? linked.minUtxo : linked.entry.minUtxo;
+  const required = await fixedPointMinUtxo(fetcher, (m) =>
+    queueOutput(scripts, withMin(m)),
+  );
+  const element = withMin(required > current ? required : current);
+  return { element, part: queueOutput(scripts, element) };
+}
+
+/**
+ * Validity window of a request, capped at `max_validity_width`. A node
+ * cannot translate times past its forecast horizon, which is short on
+ * a devnet, so keep this small.
+ */
+export const REQUEST_TTL_MS = 180_000;
+
+/**
+ * Build a withdrawal request: an unlinked node locking `shares` of
+ * `tranche`, paying out to `owner` when settled. Spends `seed` (any UTxO
+ * the payer owns), which fixes the node's key, and no vault UTxO.
+ * `inserted_at` is the slot-aligned upper bound of the validity range.
+ * The node joins the list when Admit links it.
+ */
+export async function requestWithdrawal(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    params: VaultParams;
+    tranche: Tranche;
+    shares: bigint;
+    owner: string;
+    seed: UTxO;
+    now?: number;
+  },
+): Promise<{ built: BuiltTx; entry: QueueEntry; key: string }> {
+  const { scripts, params, tranche, seed } = input;
+  const seedRef = {
+    txHash: seed.input.txHash,
+    outputIndex: seed.input.outputIndex,
+  };
+  const key = queueNodeKey(seedRef);
+
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const now = input.now ?? (await chainTime(input.provider));
+  const from = slotStart(builder, now);
+  const width = Math.min(REQUEST_TTL_MS, Number(params.maxValidityWidth));
+  const until = slotStart(builder, from + width);
+  const draft: QueueEntry = {
+    owner: input.owner,
+    tranche,
+    shares: input.shares,
+    insertedAt: BigInt(until),
+    minUtxo: 0n,
+  };
+  const minUtxo = await fixedPointMinUtxo(input.provider, (m) =>
+    queueOutput(scripts, {
+      kind: "node",
+      key,
+      entry: { ...draft, minUtxo: m },
+      next: QUEUE_UNLINKED,
+    }),
+  );
+  const entry = { ...draft, minUtxo };
+  const parts: PartEntry[] = [
+    spend.pubKey({ utxo: toMeshUtxo(seed) }),
+    mint.plutus({
+      script: scripts.vault,
+      redeemer: { data: VOID },
+      assets: { [queueNodeName(key)]: 1n },
+    }),
+    vaultLogic(scripts, requestAction(tranche, seedRef)),
+    queueOutput(scripts, { kind: "node", key, entry, next: QUEUE_UNLINKED }),
+    validity({ from, until }),
+  ];
+  const built = await builder.build(parts, { payer: input.wallet });
+  return { built, entry, key };
+}
+
+/**
+ * Build an Admit linking `tranche`'s oldest unlinked nodes into its list:
+ * the anchor is the last list element sorting before the oldest unlinked
+ * node, and the run is every unlinked node (up to `limit`) sorting before
+ * the anchor's old link. Throws if none is waiting.
+ */
+export async function admitNodes(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    tranche: Tranche;
+    limit?: number;
+  },
+): Promise<{ built: BuiltTx; keys: string[] }> {
+  const { scripts, tranche } = input;
+  const networkId = networkConfig(input.network).networkId;
+  const { root, linked, unlinked } = await readQueue(
+    input.provider,
+    scripts,
+    tranche,
+    networkId,
+  );
+  const oldest = unlinked[0];
+  if (oldest === undefined) throw new Error(`No unlinked ${tranche} node`);
+  const before = linked.filter((n) =>
+    sortsBefore(nodePosition(n), nodePosition(oldest)),
+  );
+  const anchorNode = before.at(-1);
+  const anchor: QueueItem =
+    anchorNode === undefined
+      ? root
+      : {
+          utxo: anchorNode.utxo,
+          element: {
+            kind: "node",
+            key: anchorNode.key,
+            entry: anchorNode.entry,
+            next: anchorNode.next,
+          },
+        };
+  const oldLink = anchor.element.next;
+  const run = unlinked
+    .filter((n) => sortsBefore(nodePosition(n), oldLink))
+    .slice(0, input.limit ?? 10);
+  const links = [...run.slice(1).map(nodePosition), oldLink];
+
+  const spendVault = (utxo: UTxO) =>
+    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+  const continued = [
+    await continuedOutput(
+      input.provider,
+      scripts,
+      anchor.element,
+      nodePosition(run[0]!),
+    ),
+    ...(await Promise.all(
+      run.map((n, i) =>
+        continuedOutput(
+          input.provider,
+          scripts,
+          { kind: "node", key: n.key, entry: n.entry, next: n.next },
+          links[i]!,
+        ),
+      ),
+    )),
+  ];
+  const parts: PartEntry[] = [
+    spendVault(anchor.utxo),
+    ...run.map((n) => spendVault(n.utxo)),
+    vaultLogic(scripts, admitAction(tranche)),
+    // Positional: the anchor, then the run in position order.
+    ...continued.map((c) => c.part),
+  ];
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const built = await builder.build(parts, { payer: input.wallet });
+  return { built, keys: run.map((n) => n.key) };
+}
+
+/** Validity window of a settlement. */
+export const SETTLE_TTL_MS = 180_000;
+
+/** Earliest time (POSIX ms) a linked entry can be paid, before wind-down. */
+export function payableFrom(params: VaultParams, e: QueueEntry): number {
+  const notice = e.tranche === "junior" ? params.juniorNotice : 0n;
+  const wait = notice > params.admitDelay ? notice : params.admitDelay;
+  return Number(e.insertedAt + wait);
+}
+
+/**
+ * Build a settlement of up to `limit` first linked nodes: seniors while
+ * any are linked, else juniors. Strict order: it stops at the first node
+ * still younger than `admit_delay` or, for juniors, in its notice
+ * period. Outputs: state, root, then one payout per node in list order.
+ * Throws if nothing is payable.
+ */
+export async function settleQueue(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    params: VaultParams;
+    limit?: number;
+    now?: number;
+  },
+): Promise<{ built: BuiltTx; paid: QueueEntry[]; amounts: bigint[] }> {
+  const { scripts, params } = input;
+  const networkId = networkConfig(input.network).networkId;
+  const current = await readVault(input.provider, scripts, networkId);
+  if (current === undefined) throw new Error("Vault state UTxO not found");
+  const old = current.state;
+  const seniors = await readQueue(input.provider, scripts, "senior", networkId);
+  const tranche: Tranche = seniors.linked.length > 0 ? "senior" : "junior";
+  const queue =
+    tranche === "senior"
+      ? seniors
+      : await readQueue(input.provider, scripts, "junior", networkId);
+  if (queue.linked.length === 0) throw new Error("Nothing linked to settle");
+
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const from = slotStart(
+    builder,
+    input.now ?? (await chainTime(input.provider)),
+  );
+  const nodes = queue.linked.slice(0, input.limit ?? 10);
+  const payable = (n: QueueNodeItem) =>
+    old.woundDown && tranche === "junior"
+      ? Number(n.entry.insertedAt + params.admitDelay) <= from
+      : payableFrom(params, n.entry) <= from;
+  const waiting = nodes.findIndex((n) => !payable(n));
+  if (waiting !== -1) nodes.length = waiting; // Strict order: stop at the first waiting.
+  if (nodes.length === 0) {
+    throw new Error(
+      `Head entry is not payable until ${payableFrom(params, queue.linked[0]!.entry)}`,
+    );
+  }
+  const paid = nodes.map((n) => n.entry);
+
+  let [shares, value] =
+    tranche === "senior"
+      ? [old.seniorShares, old.seniorValue]
+      : [old.juniorShares, old.juniorValue];
+  const amounts: bigint[] = [];
+  for (const e of paid) {
+    const amount = (e.shares * value) / shares;
+    amounts.push(amount);
+    shares -= e.shares;
+    value -= amount;
+  }
+  const next: VaultState =
+    tranche === "senior"
+      ? { ...old, seniorShares: shares, seniorValue: value }
+      : { ...old, juniorShares: shares, juniorValue: value };
+
+  const burn: Record<string, bigint> = {
+    [SHARE_TOKEN[tranche]]: -paid.reduce((sum, e) => sum + e.shares, 0n),
+  };
+  for (const n of nodes) burn[queueNodeName(n.key)] = -1n;
+
+  const payout = (e: QueueEntry, amount: bigint) =>
+    output({
+      address: e.owner,
+      value:
+        params.asset.policyId === ""
+          ? { lovelace: e.minUtxo + amount }
+          : {
+              lovelace: e.minUtxo,
+              [params.asset.policyId + params.asset.assetName]: amount,
+            },
+    });
+
+  const spendVault = (utxo: UTxO) =>
+    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+  const root = await continuedOutput(
+    input.provider,
+    scripts,
+    queue.root.element,
+    nodes.at(-1)!.next,
+  );
+  const parts: PartEntry[] = [
+    spendVault(current.utxo),
+    spendVault(queue.root.utxo),
+    ...nodes.map((n) => spendVault(n.utxo)),
+    // Juniors are paid only while the senior queue is empty.
+    tranche === "junior" && referenceInput({ utxo: seniors.root.utxo }),
+    mint.plutus({
+      script: scripts.vault,
+      redeemer: { data: VOID },
+      assets: burn,
+    }),
+    vaultLogic(scripts, settleAction(tranche)),
+    // Positional: state, root, then one payout per node in list order.
+    stateOutput(scripts, params, next),
+    root.part,
+    ...paid.map((e, i) => payout(e, amounts[i]!)),
+    validity({ from, until: from + SETTLE_TTL_MS }),
+  ];
+  const built = await builder.build(parts, { payer: input.wallet });
+  return { built, paid, amounts };
 }
 
 // ## Decoding
@@ -380,13 +982,18 @@ type PlutusJson = {
   map?: { k: PlutusJson; v: PlutusJson }[];
 };
 
-function fields(value: PlutusJson | undefined, index: number, arity: number): PlutusJson[] {
+function fields(
+  value: PlutusJson | undefined,
+  index: number,
+  arity: number,
+): PlutusJson[] {
   const c = value?.constructor;
   const f = value?.fields;
   if ((typeof c !== "number" && typeof c !== "bigint") || Number(c) !== index) {
     throw new Error(`Vault state: expected Constr ${index}`);
   }
-  if (!Array.isArray(f) || f.length !== arity) throw new Error("Vault state: bad arity");
+  if (!Array.isArray(f) || f.length !== arity)
+    throw new Error("Vault state: bad arity");
   return f;
 }
 
@@ -406,7 +1013,10 @@ const bool = (v: PlutusJson | undefined): boolean => {
 };
 
 /** Decode a state datum (CBOR hex). */
-export function decodeVaultState(datumCbor: string, networkId: number): VaultState {
+export function decodeVaultState(
+  datumCbor: string,
+  networkId: number,
+): VaultState {
   const json = deserializeDatum<PlutusJson>(datumCbor);
   const f = fields(json, 0, 9);
   return {
@@ -419,5 +1029,52 @@ export function decodeVaultState(datumCbor: string, networkId: number): VaultSta
     sponsorLocked: int(f[6]),
     minUtxo: int(f[7]),
     woundDown: bool(f[8]),
+  };
+}
+
+const tranche = (v: PlutusJson | undefined): Tranche =>
+  bool(v) ? "junior" : "senior";
+
+function link(v: PlutusJson | undefined): QueueLink {
+  const [at, key] = fields(v, 0, 2);
+  if (typeof key?.bytes !== "string" || key.bytes.length !== 56) {
+    throw new Error("Queue: expected a 28-byte link key");
+  }
+  return { at: int(at), key: key.bytes };
+}
+
+function queueEntry(v: PlutusJson | undefined, networkId: number): QueueEntry {
+  const f = fields(v, 0, 5);
+  return {
+    owner: serializeAddressObj(f[0] as never, networkId),
+    tranche: tranche(f[1]),
+    shares: int(f[2]),
+    insertedAt: int(f[3]),
+    minUtxo: int(f[4]),
+  };
+}
+
+/** Decode a queue datum (CBOR hex): a root or a node. */
+export function decodeQueueElement(
+  datumCbor: string,
+  networkId: number,
+): QueueElement {
+  const json = deserializeDatum<PlutusJson>(datumCbor);
+  if (Number(json?.constructor) === 0) {
+    const f = fields(json, 0, 3);
+    return {
+      kind: "root",
+      tranche: tranche(f[0]),
+      minUtxo: int(f[1]),
+      next: link(f[2]),
+    };
+  }
+  const f = fields(json, 1, 3);
+  if (typeof f[0]?.bytes !== "string") throw new Error("Queue: expected a key");
+  return {
+    kind: "node",
+    key: f[0].bytes,
+    entry: queueEntry(f[1], networkId),
+    next: link(f[2]),
   };
 }

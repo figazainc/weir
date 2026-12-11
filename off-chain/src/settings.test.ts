@@ -25,7 +25,6 @@ const SETTINGS: VaultSettings = {
   adapters: [
     {
       adapterHash: "11".repeat(28),
-      stateNftPolicy: "22".repeat(28),
       cap: 1_000_000_000n,
     },
   ],
@@ -85,7 +84,7 @@ describe("Vault Settings off-chain", () => {
     const value = { ...SETTINGS, depositsPaused: true };
     expect(serializeData(storedSettingsData(value), "Mesh")).toBe(
       "d8799fd8799fd87a809fd8799f581c11111111111111111111111111111111111111111111111111111111" +
-        "581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87980" +
+        "1a3b9aca00ffffd87980" +
         "581c33333333333333333333333333333333333333333333333333333333ffff",
     );
   });

@@ -1,5 +1,7 @@
-//// Tests for `weir/vault_logic`: Create and Deposit.
+//// Tests for `weir/vault_logic`: Create, Deposit, Request, Admit and
+//// Settle.
 
+use aiken/collection/list
 use aiken/fuzz
 use aiken/interval
 use cardano/address.{Address, Inline, Script, VerificationKey}
@@ -9,13 +11,15 @@ use cardano/transaction.{
 }
 use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
-  Deposit, Junior, Senior, SettingsNft, StoredSettings, Tranche, VaultParams,
-  VaultSettings, VaultState, junior_token_name, lovelace, senior_token_name,
-  state_token_name,
+  Admit, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
+  QueueRoot, Request, Senior, SettingsNft, Settle, StoredSettings, Tranche,
+  VaultParams, VaultSettings, VaultState, junior_token_name, lovelace, position,
+  queue_end, queue_node_key, queue_node_name, queue_root_name, queue_unlinked,
+  senior_token_name, share_token_name, state_token_name,
 }
 use weir/vault_logic.{
-  Wiring, create, deposit, junior_floor_holds, shares_for_deposit, state_value,
-  validate, vault_address,
+  Wiring, create, deposit, junior_floor_holds, payout_for, shares_for_deposit,
+  state_value, validate, vault_address,
 }
 
 // ## Fixtures
@@ -52,11 +56,12 @@ fn params() -> VaultParams {
     junior_bonus_bps: 2_000,
     min_reserve_bps: 3_000,
     yield_script: #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    adapters: [],
     settings: None,
     maturity,
-    min_request: 10_000_000,
     junior_notice: 604_800_000,
     max_validity_width: 600_000,
+    admit_delay: 300_000,
   }
 }
 
@@ -109,8 +114,58 @@ fn logic_tx() -> Transaction {
 fn create_tx(output: Output) -> Transaction {
   Transaction {
     ..logic_tx(),
-    outputs: [output],
-    mint: assets.from_asset(wiring.state_policy, state_token_name, 1),
+    outputs: [
+      output,
+      queue_output(empty_root(Senior)),
+      queue_output(empty_root(Junior)),
+    ],
+    mint: assets.from_asset(wiring.state_policy, state_token_name, 1)
+      |> assets.add(wiring.own, queue_root_name(Senior), 1)
+      |> assets.add(wiring.own, queue_root_name(Junior), 1),
+  }
+}
+
+fn empty_root(tranche: Tranche) -> QueueElement {
+  QueueRoot { tranche, min_utxo: 2_000_000, next: queue_end }
+}
+
+/// The exact value a queue UTxO must hold.
+fn queue_value(element: QueueElement) -> assets.Assets {
+  when element is {
+    QueueRoot { tranche, min_utxo, .. } ->
+      assets.from_lovelace(min_utxo)
+        |> assets.add(wiring.own, queue_root_name(tranche), 1)
+    QueueNode { key, entry, .. } ->
+      assets.from_lovelace(entry.min_utxo)
+        |> assets.add(wiring.own, share_token_name(entry.tranche), entry.shares)
+        |> assets.add(wiring.own, queue_node_name(key), 1)
+  }
+}
+
+fn queue_output(element: QueueElement) -> Output {
+  Output {
+    address: vault_address(wiring),
+    value: queue_value(element),
+    datum: InlineDatum(element),
+    reference_script: None,
+  }
+}
+
+/// A queue input at outref `#05..05#index`.
+fn queue_input(element: QueueElement, index: Int) -> Input {
+  Input {
+    output_reference: OutputReference {
+      transaction_id: #"0505050505050505050505050505050505050505050505050505050505050505",
+      output_index: index,
+    },
+    output: queue_output(element),
+  }
+}
+
+fn relink(element: QueueElement, next: QueueLink) -> QueueElement {
+  when element is {
+    QueueRoot { tranche, min_utxo, .. } -> QueueRoot { tranche, min_utxo, next }
+    QueueNode { key, entry, .. } -> QueueNode { key, entry, next }
   }
 }
 
@@ -241,8 +296,8 @@ test create_rejects_reference_script() fail {
   create(params(), wiring, create_tx(output))
 }
 
-test create_rejects_second_vault_output() fail {
-  let output = state_output(params(), fresh_state())
+test create_rejects_extra_vault_output() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
   let junk = Output {
     address: vault_address(wiring),
     value: assets.from_lovelace(2_000_000),
@@ -252,8 +307,50 @@ test create_rejects_second_vault_output() fail {
   create(
     params(),
     wiring,
-    Transaction { ..create_tx(output), outputs: [output, junk] },
+    Transaction { ..tx, outputs: list.concat(tx.outputs, [junk]) },
   )
+}
+
+test create_rejects_root_with_a_link() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, _] = tx.outputs
+  let junior = queue_output(
+    relink(empty_root(Junior), QueueLink { at: now, key: #"a1" }),
+  )
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, senior, junior] },
+  )
+}
+
+/// A root must start at the end marker, never as unlinked.
+test create_rejects_unlinked_root() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, _] = tx.outputs
+  let junior = queue_output(relink(empty_root(Junior), queue_unlinked))
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, senior, junior] },
+  )
+}
+
+test create_rejects_swapped_roots() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, junior] = tx.outputs
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, junior, senior] },
+  )
+}
+
+test create_rejects_missing_root() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, _] = tx.outputs
+  let mint = assets.add(tx.mint, wiring.own, queue_root_name(Junior), -1)
+  create(params(), wiring, Transaction { ..tx, outputs: [state, senior], mint })
 }
 
 test create_rejects_starting_wound_down() fail {
@@ -537,4 +634,1014 @@ test validate_rejects_state_mint_outside_create() fail {
   let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
   let mint = assets.add(tx.mint, wiring.state_policy, state_token_name, 1)
   validate(params(), wiring, Deposit(Senior), Transaction { ..tx, mint })
+}
+
+// ## Queue fixtures
+
+const owner =
+  Address {
+    payment_credential: VerificationKey(
+      #"99999999999999999999999999999999999999999999999999999999",
+    ),
+    stake_credential: None,
+  }
+
+/// Senior 1,000 / 1,000 shares; junior 400 / 400 (100 locked).
+fn funded_state() -> VaultState {
+  VaultState {
+    ..fresh_state(),
+    senior_shares: 1_000_000_000,
+    senior_value: 1_000_000_000,
+    sponsor_locked: 100_000_000,
+  }
+}
+
+/// Request times: `t_a < t_b < t_c`. `t_a` is the upper bound of
+/// `logic_tx()`'s validity range.
+const t_a = now + 60_000
+
+const t_b = now + 61_000
+
+const t_c = now + 62_000
+
+fn entry_at(tranche: Tranche, shares: Int, at: Int) -> QueueEntry {
+  QueueEntry { owner, tranche, shares, inserted_at: at, min_utxo: 2_000_000 }
+}
+
+fn entry(tranche: Tranche, shares: Int) -> QueueEntry {
+  entry_at(tranche, shares, t_a)
+}
+
+const key_a = #"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+
+const key_b = #"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+
+const key_c = #"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+
+fn node(key: ByteArray, e: QueueEntry, next: QueueLink) -> QueueElement {
+  QueueNode { key, entry: e, next }
+}
+
+/// The link pointing at `element`, a node.
+fn link_to(element: QueueElement) -> QueueLink {
+  expect QueueNode { key, entry: e, .. } = element
+  position(key, e)
+}
+
+fn entry_of(element: QueueElement) -> QueueEntry {
+  expect QueueNode { entry, .. } = element
+  entry
+}
+
+// ## Request
+
+const seed =
+  OutputReference {
+    transaction_id: #"0606060606060606060606060606060606060606060606060606060606060606",
+    output_index: 3,
+  }
+
+fn seed_input() -> Input {
+  Input {
+    output_reference: seed,
+    output: Output {
+      address: owner,
+      value: assets.from_lovelace(10_000_000)
+        |> assets.add(wiring.own, senior_token_name, 1_000_000_000),
+      datum: NoDatum,
+      reference_script: None,
+    },
+  }
+}
+
+/// Request `e`: spend the seed, create its unlinked node.
+fn request_tx(e: QueueEntry) -> Transaction {
+  let key = queue_node_key(seed)
+  Transaction {
+    ..logic_tx(),
+    inputs: [seed_input()],
+    outputs: [queue_output(node(key, e, queue_unlinked))],
+    mint: assets.from_asset(wiring.own, queue_node_name(key), 1),
+  }
+}
+
+fn validate_request(tranche: Tranche, tx: Transaction) -> Bool {
+  validate(params(), wiring, Request { tranche, seed }, tx)
+}
+
+fn senior_request() -> Transaction {
+  request_tx(entry(Senior, 200_000_000))
+}
+
+/// `senior_request` with its node's output replaced by `element`.
+fn with_node(tx: Transaction, element: QueueElement) -> Transaction {
+  Transaction { ..tx, outputs: [queue_output(element)] }
+}
+
+fn with_entry(tx: Transaction, e: QueueEntry) -> Transaction {
+  with_node(tx, node(queue_node_key(seed), e, queue_unlinked))
+}
+
+test request_creates_unlinked_node() {
+  validate_request(Senior, senior_request())
+}
+
+test request_junior() {
+  validate_request(Junior, request_tx(entry(Junior, 50_000_000)))
+}
+
+test request_accepts_one_share() {
+  validate_request(Senior, request_tx(entry(Senior, 1)))
+}
+
+test request_ignores_reference_inputs() {
+  let tx = senior_request()
+  validate_request(
+    Senior,
+    Transaction {
+      ..tx,
+      reference_inputs: [state_input(params(), funded_state())],
+    },
+  )
+}
+
+test request_rejects_unspent_seed() fail {
+  validate_request(Senior, Transaction { ..senior_request(), inputs: [] })
+}
+
+test request_rejects_chosen_key() fail {
+  let tx = senior_request()
+  validate_request(
+    Senior,
+    Transaction {
+      ..with_node(tx, node(key_a, entry(Senior, 200_000_000), queue_unlinked)),
+      mint: assets.from_asset(wiring.own, queue_node_name(key_a), 1),
+    },
+  )
+}
+
+test request_rejects_linked_node() fail {
+  let key = queue_node_key(seed)
+  validate_request(
+    Senior,
+    with_node(
+      senior_request(),
+      node(key, entry(Senior, 200_000_000), queue_end),
+    ),
+  )
+}
+
+test request_rejects_spending_a_vault_utxo() fail {
+  let tx = senior_request()
+  validate_request(
+    Senior,
+    Transaction {
+      ..tx,
+      inputs: [seed_input(), queue_input(empty_root(Senior), 0)],
+    },
+  )
+}
+
+test request_rejects_wrong_entry_tranche() fail {
+  validate_request(Junior, senior_request())
+}
+
+test request_rejects_zero_shares() fail {
+  validate_request(Senior, request_tx(entry(Senior, 0)))
+}
+
+test request_rejects_backdating() fail {
+  validate_request(
+    Senior,
+    with_entry(senior_request(), entry_at(Senior, 200_000_000, t_a - 1)),
+  )
+}
+
+test request_rejects_wide_validity() fail {
+  validate_request(
+    Senior,
+    Transaction {
+      ..senior_request(),
+      validity_range: interval.between(t_a - 600_001, t_a),
+    },
+  )
+}
+
+test request_rejects_unbounded_validity() fail {
+  validate_request(
+    Senior,
+    Transaction { ..senior_request(), validity_range: interval.after(now) },
+  )
+}
+
+/// A request time equal to a marker's could be confused with it.
+test request_rejects_marker_time() fail {
+  let at = types.link_at_max
+  validate_request(
+    Senior,
+    Transaction {
+      ..with_entry(senior_request(), entry_at(Senior, 200_000_000, at)),
+      validity_range: interval.between(at - 1, at),
+    },
+  )
+}
+
+test request_rejects_vault_owner() fail {
+  validate_request(
+    Senior,
+    with_entry(
+      senior_request(),
+      QueueEntry { ..entry(Senior, 200_000_000), owner: vault_address(wiring) },
+    ),
+  )
+}
+
+test request_rejects_unpayable_owner() fail {
+  let bad = Address {
+    payment_credential: VerificationKey(sponsor_key()),
+    stake_credential: Some(Inline(VerificationKey(#"01"))),
+  }
+  validate_request(
+    Senior,
+    with_entry(
+      senior_request(),
+      QueueEntry { ..entry(Senior, 200_000_000), owner: bad },
+    ),
+  )
+}
+
+test request_rejects_pointer_owner() fail {
+  let bad = Address {
+    payment_credential: VerificationKey(sponsor_key()),
+    stake_credential: Some(
+      address.Pointer {
+        slot_number: 1,
+        transaction_index: 0,
+        certificate_index: 0,
+      },
+    ),
+  }
+  validate_request(
+    Senior,
+    with_entry(
+      senior_request(),
+      QueueEntry { ..entry(Senior, 200_000_000), owner: bad },
+    ),
+  )
+}
+
+test request_rejects_stray_node_value() fail {
+  let tx = senior_request()
+  expect [out] = tx.outputs
+  validate_request(
+    Senior,
+    Transaction {
+      ..tx,
+      outputs: [Output { ..out, value: assets.add(out.value, "", "", 1) }],
+    },
+  )
+}
+
+test request_rejects_node_elsewhere() fail {
+  let tx = senior_request()
+  expect [out] = tx.outputs
+  validate_request(
+    Senior,
+    Transaction { ..tx, outputs: [Output { ..out, address: owner }] },
+  )
+}
+
+test request_rejects_minting_shares() fail {
+  let tx = senior_request()
+  let mint = assets.add(tx.mint, wiring.own, senior_token_name, 1)
+  validate_request(Senior, Transaction { ..tx, mint })
+}
+
+test request_rejects_stake_reward_withdrawal() fail {
+  validate_request(
+    Senior,
+    Transaction {
+      ..senior_request(),
+      withdrawals: [
+        Pair(Script(wiring.own), 0),
+        Pair(Script(wiring.stake_script), 5_000_000),
+      ],
+    },
+  )
+}
+
+test create_rejects_unpayable_sponsor() fail {
+  let state = VaultState {
+    ..fresh_state(),
+    sponsor: address.from_verification_key(#"0102"),
+  }
+  validate(
+    params(),
+    wiring,
+    types.Create,
+    create_tx(state_output(params(), state)),
+  )
+}
+
+test create_rejects_stake_reward_withdrawal() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  validate(
+    params(),
+    wiring,
+    types.Create,
+    Transaction {
+      ..tx,
+      withdrawals: [
+        Pair(Script(wiring.own), 0),
+        Pair(Script(wiring.stake_script), 0),
+      ],
+    },
+  )
+}
+
+// ## Admit
+
+/// Unlinked senior nodes at `t_a`, `t_b`, `t_c`.
+fn unlinked_a() -> QueueElement {
+  node(key_a, entry_at(Senior, 200_000_000, t_a), queue_unlinked)
+}
+
+fn unlinked_b() -> QueueElement {
+  node(key_b, entry_at(Senior, 100_000_000, t_b), queue_unlinked)
+}
+
+fn unlinked_c() -> QueueElement {
+  node(key_c, entry_at(Senior, 50_000_000, t_c), queue_unlinked)
+}
+
+/// Link `run` (unlinked, in position order) after `anchor`. Inputs in
+/// ledger order are not positional; outputs are: anchor, then the run.
+fn admit_tx(anchor: QueueElement, run: List<QueueElement>) -> Transaction {
+  expect [first, ..] = run
+  let links = list.concat(
+    list.drop(list.map(run, link_to), 1),
+    [link_of(anchor)],
+  )
+  Transaction {
+    ..logic_tx(),
+    inputs: list.indexed_map(
+      [anchor, ..run],
+      fn(i, element) { queue_input(element, i) },
+    ),
+    outputs: [
+      queue_output(relink(anchor, link_to(first))),
+      ..list.map2(run, links, fn(n, link) { queue_output(relink(n, link)) })
+    ],
+  }
+}
+
+fn link_of(element: QueueElement) -> QueueLink {
+  when element is {
+    QueueRoot { next, .. } -> next
+    QueueNode { next, .. } -> next
+  }
+}
+
+fn validate_admit(tranche: Tranche, tx: Transaction) -> Bool {
+  validate(params(), wiring, Admit(tranche), tx)
+}
+
+/// root -> a, in a fully admitted list.
+fn root_to_a() -> QueueElement {
+  relink(empty_root(Senior), link_to(unlinked_a()))
+}
+
+fn linked_a(next: QueueLink) -> QueueElement {
+  relink(unlinked_a(), next)
+}
+
+test admit_into_empty_list() {
+  validate_admit(Senior, admit_tx(empty_root(Senior), [unlinked_a()]))
+}
+
+test admit_a_run_of_three() {
+  validate_admit(
+    Senior,
+    admit_tx(empty_root(Senior), [unlinked_a(), unlinked_b(), unlinked_c()]),
+  )
+}
+
+test admit_after_a_linked_node() {
+  validate_admit(Senior, admit_tx(linked_a(queue_end), [unlinked_b()]))
+}
+
+test admit_between_two_nodes() {
+  // a -> c; b sorts between them.
+  let c = relink(unlinked_c(), queue_end)
+  validate_admit(Senior, admit_tx(linked_a(link_to(c)), [unlinked_b()]))
+}
+
+test admit_follows_tokens_not_input_order() {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a(), unlinked_b()])
+  validate_admit(Senior, Transaction { ..tx, inputs: list.reverse(tx.inputs) })
+}
+
+test admit_rejects_an_empty_run() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  expect [anchor, _] = tx.outputs
+  expect [root_in, _] = tx.inputs
+  validate_admit(
+    Senior,
+    Transaction {
+      ..tx,
+      inputs: [root_in],
+      outputs: [Output { ..anchor, datum: InlineDatum(empty_root(Senior)) }],
+    },
+  )
+}
+
+test admit_rejects_run_out_of_order() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a(), unlinked_b()])
+  expect [root, a, b] = tx.outputs
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, b, a] })
+}
+
+test admit_rejects_skipping_ahead_of_the_anchor_link() fail {
+  // root -> a; b sorts after a, so it cannot go between root and a.
+  validate_admit(Senior, admit_tx(root_to_a(), [unlinked_b()]))
+}
+
+test admit_rejects_node_before_its_anchor() fail {
+  // Anchor b; a sorts before b.
+  let b = relink(unlinked_b(), queue_end)
+  validate_admit(Senior, admit_tx(b, [unlinked_a()]))
+}
+
+/// F9: an unlinked node is not reachable, so linking after it would
+/// strand the run.
+test admit_rejects_an_unlinked_anchor() fail {
+  validate_admit(Senior, admit_tx(unlinked_a(), [unlinked_b()]))
+}
+
+test admit_rejects_relinking_a_linked_node() fail {
+  validate_admit(Senior, admit_tx(empty_root(Senior), [linked_a(queue_end)]))
+}
+
+test admit_rejects_a_wrong_written_link() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a(), unlinked_b()])
+  expect [root, a, b] = tx.outputs
+  let off = QueueLink { at: t_b + 1, key: key_b }
+  let a = Output { ..a, datum: InlineDatum(relink(unlinked_a(), off)) }
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, a, b] })
+}
+
+test admit_rejects_dropping_the_old_link() fail {
+  // a -> c; admitting b must hand c's link to b.
+  let c = relink(unlinked_c(), queue_end)
+  let tx = admit_tx(linked_a(link_to(c)), [unlinked_b()])
+  expect [a, b] = tx.outputs
+  let b = Output { ..b, datum: InlineDatum(relink(unlinked_b(), queue_end)) }
+  validate_admit(Senior, Transaction { ..tx, outputs: [a, b] })
+}
+
+test admit_rejects_an_unmatched_unlinked_input() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  validate_admit(
+    Senior,
+    Transaction {
+      ..tx,
+      inputs: list.concat(tx.inputs, [queue_input(unlinked_b(), 7)]),
+    },
+  )
+}
+
+test admit_rejects_other_tranche_anchor() fail {
+  validate_admit(Junior, admit_tx(empty_root(Senior), [unlinked_a()]))
+}
+
+test admit_rejects_other_tranche_node() fail {
+  let junior = node(key_a, entry_at(Junior, 50_000_000, t_a), queue_unlinked)
+  validate_admit(Senior, admit_tx(empty_root(Senior), [junior]))
+}
+
+test admit_rejects_minting() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  validate_admit(
+    Senior,
+    Transaction {
+      ..tx,
+      mint: assets.from_asset(wiring.own, senior_token_name, 1),
+    },
+  )
+}
+
+test admit_rejects_spending_the_state() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  validate_admit(
+    Senior,
+    Transaction {
+      ..tx,
+      inputs: [state_input(params(), funded_state()), ..tx.inputs],
+    },
+  )
+}
+
+/// A lovelace top-up on a continued node raises its `min_utxo`; the
+/// owner gets it back at payout.
+test admit_accepts_a_lovelace_top_up() {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  expect [root, _] = tx.outputs
+  let e = QueueEntry {
+    ..entry_at(Senior, 200_000_000, t_a),
+    min_utxo: 3_000_000,
+  }
+  let a = queue_output(node(key_a, e, queue_end))
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, a] })
+}
+
+test admit_rejects_lowering_min_utxo() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  expect [root, _] = tx.outputs
+  let e = QueueEntry {
+    ..entry_at(Senior, 200_000_000, t_a),
+    min_utxo: 1_000_000,
+  }
+  let a = queue_output(node(key_a, e, queue_end))
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, a] })
+}
+
+test admit_rejects_a_token_top_up() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  expect [root, a] = tx.outputs
+  let a = Output { ..a, value: assets.add(a.value, #"0101", "x", 1) }
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, a] })
+}
+
+test admit_rejects_an_owner_swap() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  expect [root, _] = tx.outputs
+  let e = QueueEntry {
+    ..entry_at(Senior, 200_000_000, t_a),
+    owner: address.from_verification_key(sponsor_key()),
+  }
+  let a = queue_output(node(key_a, e, queue_end))
+  validate_admit(Senior, Transaction { ..tx, outputs: [root, a] })
+}
+
+// ## Settle
+
+/// Late enough to pay every node at `t_a .. t_c` past `admit_delay`.
+const settle_from = t_c + 300_000
+
+fn payout(e: QueueEntry, amount: Int) -> Output {
+  Output {
+    address: e.owner,
+    value: assets.from_lovelace(e.min_utxo + amount),
+    datum: NoDatum,
+    reference_script: None,
+  }
+}
+
+/// `entries` linked in order, the last to `end`.
+fn chain(
+  entries: List<(ByteArray, QueueEntry)>,
+  end: QueueLink,
+) -> List<QueueElement> {
+  when entries is {
+    [] -> []
+    [(key, e), ..rest] -> {
+      let next = when rest is {
+        [] -> end
+        [(k, later), ..] -> position(k, later)
+      }
+      [node(key, e, next), ..chain(rest, end)]
+    }
+  }
+}
+
+/// Settle `nodes` (in list order, following `root`) from `old` into
+/// `new`, paying `amounts`. Junior settles read an empty senior root.
+fn settle_tx(
+  old: VaultState,
+  new: VaultState,
+  root: QueueElement,
+  nodes: List<QueueElement>,
+  amounts: List<Int>,
+) -> Transaction {
+  expect QueueRoot { tranche, .. } = root
+  let paid = list.foldl(nodes, 0, fn(n, sum) { sum + entry_of(n).shares })
+  let burn = list.foldl(
+    nodes,
+    assets.from_asset(wiring.own, share_token_name(tranche), -paid),
+    fn(n, acc) {
+      expect QueueNode { key, .. } = n
+      assets.add(acc, wiring.own, queue_node_name(key), -1)
+    },
+  )
+  let rest_link = when list.last(nodes) is {
+    Some(QueueNode { next, .. }) -> next
+    _ -> fail
+  }
+  Transaction {
+    ..logic_tx(),
+    validity_range: interval.between(settle_from, settle_from + 60_000),
+    inputs: [
+      state_input(params(), old),
+      queue_input(root, 0),
+      ..list.indexed_map(nodes, fn(i, n) { queue_input(n, i + 1) })
+    ],
+    reference_inputs: when tranche is {
+      Senior -> []
+      Junior -> [queue_input(empty_root(Senior), 9)]
+    },
+    outputs: [
+      state_output(params(), new),
+      queue_output(relink(root, rest_link)),
+      ..list.map2(nodes, amounts, fn(n, a) { payout(entry_of(n), a) })
+    ],
+    mint: burn,
+  }
+}
+
+/// Senior list: root -> a (200) -> b (100).
+fn two_seniors() -> List<QueueElement> {
+  chain(
+    [
+      (key_a, entry_at(Senior, 200_000_000, t_a)),
+      (key_b, entry_at(Senior, 100_000_000, t_b)),
+    ],
+    queue_end,
+  )
+}
+
+fn senior_root() -> QueueElement {
+  expect [a, ..] = two_seniors()
+  relink(empty_root(Senior), link_to(a))
+}
+
+fn seniors_paid() -> VaultState {
+  VaultState {
+    ..funded_state(),
+    senior_shares: 700_000_000,
+    senior_value: 700_000_000,
+  }
+}
+
+fn settle_seniors() -> Transaction {
+  settle_tx(
+    funded_state(),
+    seniors_paid(),
+    senior_root(),
+    two_seniors(),
+    [200_000_000, 100_000_000],
+  )
+}
+
+fn validate_settle(tranche: Tranche, tx: Transaction) -> Bool {
+  validate(params(), wiring, Settle(tranche), tx)
+}
+
+test settle_pays_seniors_in_order() {
+  validate_settle(Senior, settle_seniors())
+}
+
+test settle_pays_a_prefix_of_the_list() {
+  // root -> a -> b; pay a only. The root then points at b.
+  expect [a, _] = two_seniors()
+  let new = VaultState {
+    ..funded_state(),
+    senior_shares: 800_000_000,
+    senior_value: 800_000_000,
+  }
+  validate_settle(
+    Senior,
+    settle_tx(funded_state(), new, senior_root(), [a], [200_000_000]),
+  )
+}
+
+test settle_follows_links_not_input_order() {
+  let tx = settle_seniors()
+  validate_settle(Senior, Transaction { ..tx, inputs: list.reverse(tx.inputs) })
+}
+
+test settle_rejects_skipping_the_head() fail {
+  expect [_, b] = two_seniors()
+  let new = VaultState {
+    ..funded_state(),
+    senior_shares: 900_000_000,
+    senior_value: 900_000_000,
+  }
+  validate_settle(
+    Senior,
+    settle_tx(funded_state(), new, senior_root(), [b], [100_000_000]),
+  )
+}
+
+test settle_rejects_paying_from_an_empty_queue() fail {
+  let tx = settle_seniors()
+  expect [state, _, ..payouts] = tx.outputs
+  let inputs = list.map(
+    tx.inputs,
+    fn(input) {
+      if input.output.datum == InlineDatum(senior_root()) {
+        queue_input(empty_root(Senior), 0)
+      } else {
+        input
+      }
+    },
+  )
+  validate_settle(
+    Senior,
+    Transaction {
+      ..tx,
+      inputs,
+      outputs: [state, queue_output(empty_root(Senior)), ..payouts],
+    },
+  )
+}
+
+/// A link whose time disagrees with the node it names never pays it.
+test settle_rejects_a_link_with_the_wrong_position() fail {
+  let root = relink(empty_root(Senior), QueueLink { at: t_a + 5, key: key_a })
+  validate_settle(
+    Senior,
+    settle_tx(
+      funded_state(),
+      seniors_paid(),
+      root,
+      two_seniors(),
+      [200_000_000, 100_000_000],
+    ),
+  )
+}
+
+test settle_rejects_an_unlinked_node() fail {
+  let a = node(key_a, entry_at(Senior, 200_000_000, t_a), queue_unlinked)
+  let new = VaultState {
+    ..funded_state(),
+    senior_shares: 800_000_000,
+    senior_value: 800_000_000,
+  }
+  validate_settle(
+    Senior,
+    settle_tx(funded_state(), new, senior_root(), [a], [200_000_000]),
+  )
+}
+
+test settle_rejects_root_not_advanced() fail {
+  let tx = settle_seniors()
+  expect [state, _, ..payouts] = tx.outputs
+  validate_settle(
+    Senior,
+    Transaction {
+      ..tx,
+      outputs: [state, queue_output(senior_root()), ..payouts],
+    },
+  )
+}
+
+test settle_accepts_a_root_top_up() {
+  let tx = settle_seniors()
+  expect [state, _, ..payouts] = tx.outputs
+  let root = QueueRoot { tranche: Senior, min_utxo: 3_000_000, next: queue_end }
+  validate_settle(
+    Senior,
+    Transaction { ..tx, outputs: [state, queue_output(root), ..payouts] },
+  )
+}
+
+test settle_rejects_lowering_root_min_utxo() fail {
+  let tx = settle_seniors()
+  expect [state, _, ..payouts] = tx.outputs
+  let root = QueueRoot { tranche: Senior, min_utxo: 1_000_000, next: queue_end }
+  validate_settle(
+    Senior,
+    Transaction { ..tx, outputs: [state, queue_output(root), ..payouts] },
+  )
+}
+
+test settle_rejects_other_tranche_root() fail {
+  validate_settle(Junior, settle_seniors())
+}
+
+/// F13: a junior entry in the senior list is never paid as senior.
+test settle_rejects_a_node_of_the_other_tranche() fail {
+  let nodes = chain([(key_a, entry_at(Junior, 200_000_000, t_a))], queue_end)
+  expect [a] = nodes
+  let new = VaultState {
+    ..funded_state(),
+    senior_shares: 800_000_000,
+    senior_value: 800_000_000,
+  }
+  validate_settle(
+    Senior,
+    settle_tx(
+      funded_state(),
+      new,
+      relink(empty_root(Senior), link_to(a)),
+      nodes,
+      [200_000_000],
+    ),
+  )
+}
+
+test settle_rejects_a_node_younger_than_admit_delay() fail {
+  let from = t_b + params().admit_delay - 1
+  validate_settle(
+    Senior,
+    Transaction {
+      ..settle_seniors(),
+      validity_range: interval.between(from, from + 60_000),
+    },
+  )
+}
+
+test settle_rejects_swapped_payouts() fail {
+  let tx = settle_seniors()
+  expect [state, root, a, b] = tx.outputs
+  validate_settle(Senior, Transaction { ..tx, outputs: [state, root, b, a] })
+}
+
+test settle_rejects_short_payout() fail {
+  validate_settle(
+    Senior,
+    settle_tx(
+      funded_state(),
+      seniors_paid(),
+      senior_root(),
+      two_seniors(),
+      [200_000_000, 99_999_999],
+    ),
+  )
+}
+
+/// F8: the settler may add lovelace, so a min-UTxO rise cannot make a
+/// payout unpayable.
+test settle_accepts_extra_payout_lovelace() {
+  let tx = settle_seniors()
+  expect [state, root, a, b] = tx.outputs
+  let b = Output { ..b, value: assets.add(b.value, "", "", 1_000_000) }
+  validate_settle(Senior, Transaction { ..tx, outputs: [state, root, a, b] })
+}
+
+test settle_rejects_an_extra_payout_token() fail {
+  let tx = settle_seniors()
+  expect [state, root, a, b] = tx.outputs
+  let b = Output { ..b, value: assets.add(b.value, #"0101", "x", 1) }
+  validate_settle(Senior, Transaction { ..tx, outputs: [state, root, a, b] })
+}
+
+test settle_rejects_payout_with_datum() fail {
+  let tx = settle_seniors()
+  expect [state, root, a, b] = tx.outputs
+  let b = Output { ..b, datum: InlineDatum(0) }
+  validate_settle(Senior, Transaction { ..tx, outputs: [state, root, a, b] })
+}
+
+test settle_rejects_keeping_shares_unburned() fail {
+  let tx = settle_seniors()
+  let mint = assets.add(tx.mint, wiring.own, senior_token_name, 1)
+  validate_settle(Senior, Transaction { ..tx, mint })
+}
+
+/// One junior node c of 50 pending, senior list empty.
+fn junior_pending() -> (VaultState, VaultState, QueueElement, QueueElement) {
+  let old = funded_state()
+  let new = VaultState {
+    ..old,
+    junior_shares: 350_000_000,
+    junior_value: 350_000_000,
+  }
+  let c = node(key_c, entry_at(Junior, 50_000_000, t_c), queue_end)
+  (old, new, relink(empty_root(Junior), link_to(c)), c)
+}
+
+fn after_notice(tx: Transaction, n: QueueElement) -> Transaction {
+  let from = entry_of(n).inserted_at + params().junior_notice
+  Transaction { ..tx, validity_range: interval.between(from, from + 60_000) }
+}
+
+fn settle_junior() -> Transaction {
+  let (old, new, root, n) = junior_pending()
+  after_notice(settle_tx(old, new, root, [n], [50_000_000]), n)
+}
+
+test settle_pays_junior_after_notice() {
+  validate_settle(Junior, settle_junior())
+}
+
+test settle_rejects_junior_while_senior_pending() fail {
+  validate_settle(
+    Junior,
+    Transaction {
+      ..settle_junior(),
+      reference_inputs: [queue_input(senior_root(), 9)],
+    },
+  )
+}
+
+test settle_rejects_junior_without_senior_root() fail {
+  validate_settle(
+    Junior,
+    Transaction { ..settle_junior(), reference_inputs: [] },
+  )
+}
+
+test settle_rejects_junior_within_notice() fail {
+  let lower = t_c + params().junior_notice - 1
+  validate_settle(
+    Junior,
+    Transaction {
+      ..settle_junior(),
+      validity_range: interval.between(lower, lower + 60_000),
+    },
+  )
+}
+
+fn big_junior() -> QueueElement {
+  node(key_c, entry_at(Junior, 160_000_000, t_c), queue_end)
+}
+
+test settle_rejects_junior_below_floor() fail {
+  // Junior 400 of 1,400; paying 150 leaves 250 of 1,250 = 20%. Paying
+  // 160 leaves 240 of 1,240 < 20%.
+  let (old, new, root, _) = junior_pending()
+  let new = VaultState {
+    ..new,
+    junior_shares: 240_000_000,
+    junior_value: 240_000_000,
+  }
+  validate_settle(
+    Junior,
+    after_notice(
+      settle_tx(old, new, root, [big_junior()], [160_000_000]),
+      big_junior(),
+    ),
+  )
+}
+
+test settle_waives_floor_and_notice_after_wind_down() {
+  let (old, new, root, _) = junior_pending()
+  let old = VaultState { ..old, wound_down: True }
+  let new = VaultState {
+    ..new,
+    junior_shares: 240_000_000,
+    junior_value: 240_000_000,
+    wound_down: True,
+  }
+  validate_settle(
+    Junior,
+    settle_tx(old, new, root, [big_junior()], [160_000_000]),
+  )
+}
+
+test settle_rejects_empty_batch() fail {
+  let tx = Transaction {
+    ..logic_tx(),
+    inputs: [
+      state_input(params(), funded_state()),
+      queue_input(senior_root(), 0),
+    ],
+    outputs: [
+      state_output(params(), funded_state()),
+      queue_output(senior_root()),
+    ],
+  }
+  validate_settle(Senior, tx)
+}
+
+/// Payouts round down: never more than the shares are worth, by less
+/// than one unit.
+test prop_payout_rounds_for_the_vault(case via priced_deposit()) {
+  let (redeemed, shares, value) = case
+  let shares = shares + redeemed
+  let amount = payout_for(redeemed, shares, value)
+  and {
+    amount * shares <= redeemed * value,
+    ( amount + 1 ) * shares > redeemed * value,
+  }
+}
+
+/// A payout never lowers the share price for those who stay.
+test prop_payout_keeps_share_price(case via priced_deposit()) {
+  let (redeemed, staying, value) = case
+  let shares = staying + redeemed
+  let amount = payout_for(redeemed, shares, value)
+  // (value - amount) / staying >= value / shares
+  ( value - amount ) * shares >= value * staying
+}
+
+/// Conservation: a payout short of the exact amount is rejected. (Extra
+/// lovelace is allowed, F8: it comes from the settler, not the reserve,
+/// which the exact state value pins.)
+test prop_settle_rejects_short_payout(
+  drift via fuzz.int_between(-100_000_000, -1),
+) fail {
+  validate(
+    params(),
+    wiring,
+    Settle(Senior),
+    settle_tx(
+      funded_state(),
+      seniors_paid(),
+      senior_root(),
+      two_seniors(),
+      [200_000_000, 100_000_000 + drift],
+    ),
+  )
 }
