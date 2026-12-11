@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>weir</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="icon" href="assets/weir-icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700;800&family=Schibsted+Grotesk:wght@400;500;700;800;900&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0C0D10;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+a:hover{opacity:.7}
+input::placeholder{color:inherit;opacity:.45}
+input:focus{outline:none}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+</style>
+</helmet>
+<div data-screen-label="weir homepage" style="max-width:1280px;margin:0 auto;background:#0C0D10;color:#EDEEF2;font-family:'Schibsted Grotesk',sans-serif">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;padding:24px 56px;border-bottom:1px solid #262931">
+    <div style="display:flex;align-items:center;gap:10px"><svg aria-hidden="true" viewBox="0 0 1080 1080" width="32" height="32" style="border-radius:8px;display:block"><rect width="1080" height="1080" fill="#9AA5FF"></rect><g transform="translate(539.8 745.5) scale(0.78)"><path d="M-67.07 0L-336.82 0L-450.96-526.82L-249.99-526.82L-199.75-154.14L-123.17-526.82L139.26-526.82L212.43-161.46L264.63-526.82L451.45-526.82L336.33 0L66.58 0L1.22-376.58L-67.07 0Z" fill="#C6F432"></path></g></svg><span style="font-weight:900;font-size:24px;letter-spacing:-.04em">weir</span></div>
+    <div style="display:flex;gap:36px;font-size:15px;color:#9A9DA8"><a href="#how">How it works</a><a href="#institutions">For institutions</a><a href="#">Docs</a><a href="#">GitHub</a></div>
+    <div style="display:flex;gap:12px;align-items:center">
+      <a href="#" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;border:1px solid #3A3E48">Try preprod demo</a>
+      <a href="#waitlist" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;background:#EDEEF2;color:#0C0D10">Join waitlist</a>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:72px;padding:88px 56px 96px;align-items:center">
+    <div style="display:flex;flex-direction:column;gap:32px">
+      <span style="font:500 13px 'JetBrains Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#9A9DA8">Tranched funds · built on Cardano</span>
+      <h1 style="margin:0;font-size:88px;line-height:.94;font-weight:900;letter-spacing:-.05em;text-wrap:balance">Structured funds,<br><span style="color:#C6F432">enforced on-chain.</span></h1>
+      <p style="margin:0;font-size:20px;line-height:1.5;color:#B4B7C0;max-width:540px;text-wrap:pretty">weir divides a single pool into two tranches. The senior tranche is paid first and protected by a loss buffer. The junior tranche absorbs losses first and, in return, earns part of the senior tranche's yield. The split follows deposits, and the contract keeps junior above a set floor.</p>
+      <div style="display:flex;gap:8px;max-width:540px;background:#16181D;border:1px solid #262931;border-radius:999px;padding:6px">
+        <label for="waitlist-email-top" class="sr-only">Email address</label><input id="waitlist-email-top" placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#EDEEF2;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
+        <button onClick="{{ join }}" style="border:0;border-radius:999px;background:#EDEEF2;color:#0C0D10;font:700 15px 'Schibsted Grotesk',sans-serif;padding:14px 22px;cursor:pointer">{{ joinLabel }}</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;font-family:'JetBrains Mono',monospace">
+      <div style="display:flex;justify-content:space-between;font-size:13px;color:#9A9DA8"><span>↓ gains: pro-rata · {{ bonus }}% of senior's to junior</span><span>fund ADA-01 · simulated</span></div>
+      <div style="display:flex;flex-direction:column;gap:2px;height:540px"><div style="flex:{{ srFlex }} 1 0;min-height:200px;box-sizing:border-box;background:#9AA5FF;color:#0C0D10;border-radius:14px 14px 4px 4px;padding:24px;display:flex;flex-direction:column;justify-content:space-between">
+        <div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font:800 26px 'Schibsted Grotesk',sans-serif">Senior</span><span style="font-size:14px">{{ srShareLabel }} of fund</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px"><span style="font-size:52px;font-weight:800;letter-spacing:-.03em">{{ srNav }}</span><span style="font-size:14px">per unit · paid first · redeems first</span></div>
+      </div>
+      <div style="flex:{{ jrFlex }} 1 0;min-height:100px;box-sizing:border-box;position:relative;background:#C6F432;color:#0C0D10;border-radius:4px 4px 14px 14px;padding:16px 24px;display:flex;flex-direction:column;justify-content:space-between">
+        <div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font:800 26px 'Schibsted Grotesk',sans-serif">Junior</span><span style="font-size:14px">{{ jrShareLabel }} · floor {{ jrMin }}%</span></div>
+        <div style="display:flex;align-items:baseline;gap:12px"><span style="font-size:44px;font-weight:800;letter-spacing:-.03em">{{ jrNav }}</span><span style="font-size:14px">per unit · first loss</span></div>
+        <div title="Junior floor" style="position:absolute;left:0;right:0;bottom:0;height:{{ floorPct }}%;border-radius:0 0 14px 14px;background:repeating-linear-gradient(135deg,rgba(12,13,16,.07) 0 6px,transparent 6px 12px);pointer-events:none"></div>
+      </div></div>
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:13px;color:#9A9DA8"><span>↑ losses absorbed by junior first</span><span>split moves with deposits · hatched = floor</span></div>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));background:#EDEEF2;color:#0C0D10">
+    <div style="padding:28px 32px 28px 56px;display:flex;flex-direction:column;gap:4px;border-right:1px solid #D3D6DC"><span style="font-size:13px;color:#555A64">Total value locked</span><span style="font:700 30px 'JetBrains Mono',monospace">{{ tvl }}</span></div>
+    <div style="padding:28px 32px;display:flex;flex-direction:column;gap:4px;border-right:1px solid #D3D6DC"><span style="font-size:13px;color:#555A64">Senior NAV / unit</span><span style="font:700 30px 'JetBrains Mono',monospace">{{ srNav }}</span></div>
+    <div style="padding:28px 32px;display:flex;flex-direction:column;gap:4px;border-right:1px solid #D3D6DC"><span style="font-size:13px;color:#555A64">Junior NAV / unit</span><span style="font:700 30px 'JetBrains Mono',monospace">{{ jrNav }}</span></div>
+    <div style="padding:28px 32px;display:flex;flex-direction:column;gap:4px;border-right:1px solid #D3D6DC"><span style="font-size:13px;color:#555A64">Junior share · floor {{ jrMin }}%</span><span style="font:700 30px 'JetBrains Mono',monospace">{{ jrShareLive }}</span></div>
+    <div style="padding:28px 32px;display:flex;flex-direction:column;gap:4px"><span style="font-size:13px;color:#555A64">Withdrawal queue</span><span style="font:700 30px 'JetBrains Mono',monospace">{{ queue }}</span></div>
+  </div>
+
+  <div style="padding:104px 56px 96px;display:flex;flex-direction:column;gap:48px">
+    <h2 style="margin:0;font-size:56px;line-height:.95;font-weight:900;letter-spacing:-.045em;max-width:760px;text-wrap:balance">Two tranches, one capital structure.</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px">
+      <div style="background:#16181D;border-radius:16px;padding:36px;display:flex;flex-direction:column;gap:28px">
+        <div style="display:flex;align-items:center;gap:12px"><span style="width:14px;height:14px;border-radius:4px;background:#9AA5FF"></span><span style="font-size:28px;font-weight:800;letter-spacing:-.02em">Senior tranche</span></div>
+        <div style="display:flex;flex-direction:column;border-top:1px solid #2A2D35;font-size:17px">
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Earns its pro-rata share of yield, less the junior bonus</span>
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Bears losses only after the junior buffer is exhausted</span>
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Redemptions settled before any junior request</span>
+        </div>
+      </div>
+      <div style="background:#16181D;border-radius:16px;padding:36px;display:flex;flex-direction:column;gap:28px">
+        <div style="display:flex;align-items:center;gap:12px"><span style="width:14px;height:14px;border-radius:4px;background:#C6F432"></span><span style="font-size:28px;font-weight:800;letter-spacing:-.02em">Junior tranche</span></div>
+        <div style="display:flex;flex-direction:column;border-top:1px solid #2A2D35;font-size:17px">
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Earns its pro-rata share plus {{ bonus }}% of senior yield</span>
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Absorbs losses first, up to its full balance</span>
+          <span style="padding:14px 0;border-bottom:1px solid #2A2D35">Withdrawals wait a notice period and never breach the {{ jrMin }}% floor</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="how" style="padding:0 56px 104px;display:flex;flex-direction:column;gap:40px">
+    <span style="font:500 13px 'JetBrains Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#9A9DA8">How it works</span>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:32px">
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:2px solid #EDEEF2;padding-top:20px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">01</span><span style="font-size:20px;font-weight:800">Subscribe</span><span style="color:#B4B7C0;line-height:1.5">Investors pick a tranche and receive units at its current NAV. Senior deposits are accepted only while junior stays above its floor.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:2px solid #EDEEF2;padding-top:20px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">02</span><span style="font-size:20px;font-weight:800">Earn</span><span style="color:#B4B7C0;line-height:1.5">Capital is allocated to approved strategies within set caps and a cash reserve.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:2px solid #EDEEF2;padding-top:20px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">03</span><span style="font-size:20px;font-weight:800">Share yield</span><span style="color:#B4B7C0;line-height:1.5">Realised gains are shared pro-rata, and a fixed share of senior yield moves to junior. Losses are borne by junior first.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:2px solid #EDEEF2;padding-top:20px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">04</span><span style="font-size:20px;font-weight:800">Withdraw in order</span><span style="color:#B4B7C0;line-height:1.5">Withdrawals are queued requests. Seniors settle first, then juniors in arrival order, after a notice period and only while junior stays above its floor. Payout is set by the share price on the day it is paid.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:2px solid #EDEEF2;padding-top:20px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">05</span><span style="font-size:20px;font-weight:800">Mature</span><span style="color:#B4B7C0;line-height:1.5">At the end date, deposits close, capital returns from strategies and all holders are paid in queue order.</span></div>
+    </div>
+  </div>
+
+  <div style="background:#EDEEF2;color:#0C0D10;padding:104px 56px;display:flex;flex-direction:column;gap:56px">
+    <div style="display:flex;justify-content:space-between;align-items:end;flex-wrap:wrap;gap:24px">
+      <h2 style="margin:0;font-size:56px;line-height:.95;font-weight:900;letter-spacing:-.045em;max-width:720px;text-wrap:balance">Hard limits for every party, including us.</h2>
+      <span style="color:#555A64;line-height:1.55;max-width:380px">These rules are enforced by the contract. No key, admin or operator can override them.</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:32px">
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid #B9BDC6;padding-top:20px"><span style="font-size:20px;font-weight:800">Withdrawals cannot be paused</span><span style="color:#555A64;line-height:1.5">A pause stops new deposits only. Queued withdrawals continue to settle.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid #B9BDC6;padding-top:20px"><span style="font-size:20px;font-weight:800">Queue order is fixed</span><span style="color:#555A64;line-height:1.5">No party can reorder, skip or remove a request once it is placed.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid #B9BDC6;padding-top:20px"><span style="font-size:20px;font-weight:800">Admin changes are timelocked</span><span style="color:#555A64;line-height:1.5">Every change is published and waits out a delay before it applies, so holders can act first. Only closing the admin is immediate, and it can only stop deposits.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid #B9BDC6;padding-top:20px"><span style="font-size:20px;font-weight:800">The junior floor holds</span><span style="color:#555A64;line-height:1.5">No senior deposit or junior payout can push junior below its minimum share of the fund.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;border-top:1px solid #B9BDC6;padding-top:20px"><span style="font-size:20px;font-weight:800">Sponsor capital is paid last</span><span style="color:#555A64;line-height:1.5">A sponsor can lock junior capital as a first-loss buffer. It is released only after every investor.</span></div>
+    </div>
+  </div>
+
+  <div id="institutions" style="background:#16181D;padding:104px 56px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:64px">
+    <div style="display:flex;flex-direction:column;gap:20px">
+      <span style="font:500 13px 'JetBrains Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#9AA5FF">For institutions</span>
+      <h2 style="margin:0;font-size:48px;line-height:.98;font-weight:900;letter-spacing:-.04em;text-wrap:balance">Offer tranched funds without operating crypto infrastructure.</h2>
+      <p style="margin:0;color:#B4B7C0;line-height:1.55;font-size:17px;max-width:420px">You define the terms and approve material transactions. weir encodes them as on-chain rules, while your clients transact in fiat, units and NAV.</p>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:40px 32px">
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">01</span><span style="font-size:20px;font-weight:800">We never hold client money</span><span style="color:#B4B7C0;line-height:1.5">Funds move through licensed ramp partners or your own wallet, and a qualified custodian holds your key.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">02</span><span style="font-size:20px;font-weight:800">You own the product</span><span style="color:#B4B7C0;line-height:1.5">You set the strategy allow-list, adapter caps, junior floor, junior bonus, maturity and approval thresholds.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">03</span><span style="font-size:20px;font-weight:800">Limits enforced at execution</span><span style="color:#B4B7C0;line-height:1.5">The contract rejects any transaction that breaches your limits, regardless of signer. Compliance is verifiable in real time.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">04</span><span style="font-size:20px;font-weight:800">Fiat-native integration</span><span style="color:#B4B7C0;line-height:1.5">A REST API and webhooks handle subscriptions and redemptions. Institutions may also connect their own wallet and custodian.</span></div>
+    </div>
+  </div>
+
+  <div id="waitlist" style="background:#EDEEF2;color:#0C0D10;padding:72px 56px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:40px">
+    <span style="font-size:48px;font-weight:900;letter-spacing:-.04em">Request early access.</span>
+    <div style="display:flex;flex-direction:column;gap:14px;width:min(100%,560px)">
+      <div style="display:flex;gap:8px;font-size:14px;color:#555A64;align-items:center;flex-wrap:wrap">
+        <span>Interested as</span>
+        <button onClick="{{ intSr }}" style="border:1px solid {{ intSrBd }};background:transparent;color:#0C0D10;border-radius:999px;padding:6px 14px;font:500 14px 'Schibsted Grotesk',sans-serif;cursor:pointer">Senior investor</button>
+        <button onClick="{{ intJr }}" style="border:1px solid {{ intJrBd }};background:transparent;color:#0C0D10;border-radius:999px;padding:6px 14px;font:500 14px 'Schibsted Grotesk',sans-serif;cursor:pointer">Junior investor</button>
+        <button onClick="{{ intInst }}" style="border:1px solid {{ intInstBd }};background:transparent;color:#0C0D10;border-radius:999px;padding:6px 14px;font:500 14px 'Schibsted Grotesk',sans-serif;cursor:pointer">Institution</button>
+      </div>
+      <div style="display:flex;gap:8px;background:#DADDE3;border-radius:999px;padding:6px">
+        <label for="waitlist-email-bottom" class="sr-only">Email address</label><input id="waitlist-email-bottom" placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#0C0D10;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
+        <button onClick="{{ join }}" style="border:0;border-radius:999px;background:#0C0D10;color:#EDEEF2;font:700 15px 'Schibsted Grotesk',sans-serif;padding:14px 22px;cursor:pointer">{{ joinLabel }}</button>
+      </div>
+    </div>
+  </div>
+  <div style="padding:24px 56px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:13px;color:#9A9DA8"><span>© 2026 weir · Cardano</span><span>Demonstration page. All figures are simulated, not real fund data. Not an offer of securities.</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;liveStats&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:true,&quot;tsType&quot;:&quot;boolean&quot;},&quot;juniorBonus&quot;:{&quot;editor&quot;:&quot;range&quot;,&quot;default&quot;:20,&quot;min&quot;:0,&quot;max&quot;:50,&quot;step&quot;:5,&quot;unit&quot;:&quot;%&quot;,&quot;tsType&quot;:&quot;number&quot;},&quot;juniorMin&quot;:{&quot;editor&quot;:&quot;range&quot;,&quot;default&quot;:15,&quot;min&quot;:5,&quot;max&quot;:40,&quot;step&quot;:1,&quot;unit&quot;:&quot;%&quot;,&quot;tsType&quot;:&quot;number&quot;}}">
+class Component extends DCLogic {
+  state = { t: 0, joined: false, picks: {} };
+  componentDidMount() {
+    this.iv = setInterval(() => { if (this.props.liveStats ?? true) this.setState(s => ({ t: s.t + 1 })); }, 1800);
+  }
+  componentWillUnmount() { clearInterval(this.iv); }
+  renderVals() {
+    const t = this.state.t, jrMin = this.props.juniorMin ?? 15;
+    // No fixed split: the junior share drifts with deposits and redemptions,
+    // staying well above the floor (roughly 20.5%–25.5% here).
+    const tvl = 1438291 + t * 187 + Math.round(Math.sin(t) * 420);
+    const jr = 23 + 2.1 * Math.sin(t / 7) + 0.4 * Math.sin(t / 1.7), sr = 100 - jr;
+    const pk = this.state.picks, tog = k => () => this.setState(s => ({ picks: { ...s.picks, [k]: !s.picks[k] } }));
+    const bd = k => pk[k] ? '#0C0D10' : '#B9BDC6';
+    return {
+      tvl: '₳' + tvl.toLocaleString('en-US'),
+      srNav: '₳' + (1.0213 + t * 0.00001).toFixed(4),
+      jrNav: '₳' + (1.1847 + Math.sin(t / 2) * 0.0006).toFixed(4),
+      queue: 12 + (t % 4),
+      bonus: this.props.juniorBonus ?? 20,
+      srFlex: sr.toFixed(3), jrFlex: jr.toFixed(3),
+      srShareLabel: sr.toFixed(1) + '%', jrShareLabel: jr.toFixed(1) + '%',
+      jrMin, floorPct: Math.min(100, jrMin / jr * 100).toFixed(1),
+      jrShareLive: jr.toFixed(1) + '%',
+      join: () => this.setState({ joined: true }),
+      joinLabel: this.state.joined ? 'Request received' : 'Join waitlist',
+      intSr: tog('sr'), intJr: tog('jr'), intInst: tog('inst'),
+      intSrBd: bd('sr'), intJrBd: bd('jr'), intInstBd: bd('inst'),
+    };
+  }
+}
+</script>
+</body>
+</html>
