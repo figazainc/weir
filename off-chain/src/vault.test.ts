@@ -3,11 +3,19 @@ import {
   pubKeyAddress,
   serializeAddressObj,
   serializeData,
+  type Data,
 } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import { bundledBlueprint } from "./blueprint.js";
 import {
+  admitAction,
+  closeAction,
+  createAction,
+  depositAction,
+  releaseAction,
+  settleAction,
+  windDownAction,
   decodeQueueElement,
   decodeVaultState,
   juniorFloorHolds,
@@ -145,6 +153,28 @@ describe("vault off-chain", () => {
       next: { at: 1_700_000_120_000n, key: "a1".repeat(28) },
     };
     expect(serializeData(queueElementData(node), "Mesh")).toBe(NODE_CBOR);
+  });
+
+  // Shared fixture with on-chain `vault_action_cbor_matches_off_chain`.
+  it("encodes VaultAction like the validator", () => {
+    const enc = (d: Data) => serializeData(d, "Mesh");
+    expect([
+      enc(createAction()),
+      enc(depositAction("junior")),
+      enc(admitAction("senior")),
+      enc(settleAction("junior")),
+      enc(windDownAction()),
+      enc(releaseAction()),
+      enc(closeAction()),
+    ]).toEqual([
+      "d87980",
+      "d87a9fd87a80ff",
+      "d87c9fd87980ff",
+      "d87d9fd87a80ff",
+      "d87e80",
+      "d87f80",
+      "d9050080",
+    ]);
   });
 
   // Shared fixture with on-chain `vault_params_cbor_matches_off_chain`.

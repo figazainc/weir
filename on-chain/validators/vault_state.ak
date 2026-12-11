@@ -4,7 +4,13 @@
 //// The NFT is minted once, by spending `seed`. Its holder's payment
 //// script must run in the same transaction (a withdraw-0 withdrawal of
 //// that script), so minting it into a `vault` UTxO forces the vault's
-//// Create checks. Sent anywhere else, no vault ever accepts it.
+//// Create checks. This alone does not stop forgery: whoever spends
+//// `seed` can mint it into a script of their own and later move it to
+//// the vault address. Deposit requires the genesis marker for that
+//// reason (spec *Script wiring*, step 1).
+////
+//// Burning is always accepted: burning needs the NFT's UTxO spent, and
+//// at the vault address only the vault's Close allows that.
 ////
 //// This policy knows no other script, which breaks the hash cycle:
 //// `vault_stake` and `vault` take its policy id as a parameter.
@@ -21,23 +27,35 @@ validator vault_state(seed: OutputReference) {
   mint(_redeemer: Data, policy_id: PolicyId, tx: Transaction) {
     expect [Pair(name, quantity)] = assets.tokens(tx.mint, policy_id)
       |> dict.to_pairs
-    // Burning comes with wind-down (plan step 4).
-    expect name == state_token_name && quantity == 1
-    expect [holder] = list.filter(
-      tx.outputs,
-      fn(output) {
-        assets.quantity_of(output.value, policy_id, state_token_name) > 0
-      },
-    )
-    expect Script(holder_script) = holder.address.payment_credential
-    and {
-      list.any(tx.inputs, fn(input) { input.output_reference == seed }),
-      pairs.has_key(tx.withdrawals, Script(holder_script)),
+    expect name == state_token_name
+    if quantity == -1 {
+      True
+    } else {
+      expect quantity == 1
+      mint_once(seed, policy_id, tx)
     }
   }
 
   else(_) {
     fail
+  }
+}
+
+fn mint_once(
+  seed: OutputReference,
+  policy_id: PolicyId,
+  tx: Transaction,
+) -> Bool {
+  expect [holder] = list.filter(
+    tx.outputs,
+    fn(output) {
+      assets.quantity_of(output.value, policy_id, state_token_name) > 0
+    },
+  )
+  expect Script(holder_script) = holder.address.payment_credential
+  and {
+    list.any(tx.inputs, fn(input) { input.output_reference == seed }),
+    pairs.has_key(tx.withdrawals, Script(holder_script)),
   }
 }
 
@@ -128,11 +146,39 @@ test rejects_two() fail {
   )
 }
 
-test rejects_burn_until_wind_down() fail {
+/// The vault's Close burns it; spending it is what the vault guards.
+test accepts_burn() {
   vault_state.mint(
     test_seed,
     Void,
     test_policy,
-    mint_tx(-1, address.from_script(holder_script)),
+    Transaction {
+      ..transaction.placeholder,
+      mint: assets.from_asset(test_policy, state_token_name, -1),
+    },
+  )
+}
+
+test rejects_burning_two() fail {
+  vault_state.mint(
+    test_seed,
+    Void,
+    test_policy,
+    Transaction {
+      ..transaction.placeholder,
+      mint: assets.from_asset(test_policy, state_token_name, -2),
+    },
+  )
+}
+
+test rejects_other_name() fail {
+  vault_state.mint(
+    test_seed,
+    Void,
+    test_policy,
+    Transaction {
+      ..transaction.placeholder,
+      mint: assets.from_asset(test_policy, "other", -1),
+    },
   )
 }

@@ -297,6 +297,14 @@ pub type VaultAction {
   /// Pays the first nodes of `tranche`'s queue. Junior only while the
   /// senior queue is empty.
   Settle { tranche: Tranche }
+  /// Latches `wound_down`: at `maturity`, or on the Settings signal.
+  WindDown
+  /// Mints the sponsor's locked junior shares to `sponsor`, once wound
+  /// down with nothing deployed.
+  Release
+  /// Burns the state NFT, both roots and the genesis marker once every
+  /// claim is paid; their lovelace goes to `sponsor`.
+  Close
 }
 
 /// One lending adapter a vault may use. Fixed in `VaultParams`.
@@ -497,6 +505,21 @@ test stored_settings_cbor_matches_off_chain() {
     },
   }
   cbor.serialise(stored) == #"d8799fd8799fd87a809fd8799f581c111111111111111111111111111111111111111111111111111111111a3b9aca00ffffd87980581c33333333333333333333333333333333333333333333333333333333ffff"
+}
+
+/// Shared fixture: off-chain `*Action` redeemers must encode the same
+/// (`off-chain/src/vault.test.ts`). Catches constructor-order drift.
+test vault_action_cbor_matches_off_chain() {
+  let encode = fn(a: VaultAction) { cbor.serialise(a) }
+  and {
+    encode(Create) == #"d87980",
+    encode(Deposit { tranche: Junior }) == #"d87a9fd87a80ff",
+    encode(Admit { tranche: Senior }) == #"d87c9fd87980ff",
+    encode(Settle { tranche: Junior }) == #"d87d9fd87a80ff",
+    encode(WindDown) == #"d87e80",
+    encode(Release) == #"d87f80",
+    encode(Close) == #"d9050080",
+  }
 }
 
 /// Shared fixture: off-chain `vaultParamsData` must produce the same

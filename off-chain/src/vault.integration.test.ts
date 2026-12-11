@@ -7,8 +7,10 @@ import { describe, expect, it } from "vitest";
 
 import { bundledBlueprint } from "./blueprint.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
+import { chainTime } from "./settings.js";
 import {
   admitNodes,
+  closeVault,
   createVault,
   depositToVault,
   payableFrom,
@@ -16,11 +18,13 @@ import {
   readQueue,
   readVault,
   registerVault,
+  releaseSponsorLock,
   requestWithdrawal,
   settleQueue,
   SHARE_TOKEN,
   type VaultConfig,
   vaultScripts,
+  windDownVault,
 } from "./vault.js";
 
 // Lifecycle stages 1, 3 and 4 (docs/lifecycle.txt) on a Yaci devnet:
@@ -278,4 +282,117 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       200n * ADA + s0.minUtxo,
     ]);
   }, 600_000);
+
+  // Stage 10 (docs/lifecycle.txt): wind-down at maturity, Release, the
+  // sponsor exits as a junior, then Close.
+  it("winds down at maturity, releases the lock and closes", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+    const sponsor = await fundedWallet(provider, ["10", "500"]);
+    const depositor = await fundedWallet(provider, ["10", "1000"]);
+    const network = await resolveNetwork(
+      {
+        network: "preview",
+        networkId: 0,
+        provider: { kind: "yaci", url: indexerUrl, adminUrl },
+        mnemonic: depositor.words,
+      },
+      provider,
+    );
+    const seed = (await provider.fetchAddressUTxOs(sponsor.address)).find(
+      (u) =>
+        u.output.amount.find((a) => a.unit === "lovelace")?.quantity ===
+        "500000000",
+    )!;
+    const maturity = (await chainTime(provider)) + 120_000;
+    const config: VaultConfig = {
+      seed: { txHash: seed.input.txHash, outputIndex: seed.input.outputIndex },
+      params: {
+        asset: LOVELACE,
+        minJuniorBps: 2_000n,
+        juniorBonusBps: 0n,
+        minReserveBps: 3_000n,
+        yieldScript: "ff".repeat(28),
+        adapters: [],
+        settings: null,
+        maturity: BigInt(maturity),
+        juniorNotice: 0n,
+        maxValidityWidth: 60_000n,
+        admitDelay: 0n,
+      },
+      stakePool: "33".repeat(28),
+    };
+    const scripts = vaultScripts(bundledBlueprint!, config, 0);
+    const asDepositor = { provider, wallet: depositor.wallet, network };
+    const asSponsor = { provider, wallet: sponsor.wallet, network };
+    const opts = { ...asDepositor, scripts, params: config.params };
+
+    await submit(await registerVault(asDepositor, scripts), provider);
+    await submit(
+      await createVault({
+        ...asSponsor,
+        scripts,
+        config,
+        sponsor: sponsor.address,
+        sponsorLock: 50n * ADA,
+      }),
+      provider,
+    );
+    for (const [tranche, ada] of [["junior", 100n], ["senior", 200n]] as const) {
+      const d = await depositToVault({ ...opts, tranche, amount: ada * ADA });
+      await submit(d.built, provider);
+    }
+
+    const exit = async (
+      who: typeof depositor,
+      tranche: "senior" | "junior",
+      ada: bigint,
+    ) => {
+      const seed = (await provider.fetchAddressUTxOs(who.address))[0]!;
+      const { built, entry } = await requestWithdrawal({
+        provider,
+        wallet: who.wallet,
+        network,
+        scripts,
+        params: config.params,
+        tranche,
+        shares: ada * ADA,
+        owner: who.address,
+        seed,
+      });
+      await submit(built, provider);
+      await submit(
+        (await admitNodes({ ...asDepositor, scripts, tranche })).built,
+        provider,
+      );
+      // Payable once its time (the request's upper bound) has passed.
+      await waitUntil(provider, Number(entry.insertedAt) + 1_000);
+      await submit((await settleQueue(opts)).built, provider);
+    };
+    await exit(depositor, "senior", 200n);
+
+    // Release must wait for wind-down.
+    await expect(releaseSponsorLock(opts)).rejects.toThrow();
+    await waitUntil(provider, maturity + 1_000);
+    await submit(await windDownVault(opts), provider);
+    await expect(windDownVault(opts)).rejects.toThrow();
+    await submit(await releaseSponsorLock(opts), provider);
+    expect((await readVault(provider, scripts, 0))!.state).toMatchObject({
+      woundDown: true,
+      sponsorLocked: 0n,
+      juniorShares: 150n * ADA,
+    });
+
+    await exit(depositor, "junior", 100n);
+    // A claim remains (the sponsor's 50 shares): Close must fail.
+    await expect(closeVault(opts)).rejects.toThrow();
+    await exit(sponsor, "junior", 50n);
+
+    const sponsorBefore = (await provider.fetchAddressUTxOs(sponsor.address))
+      .length;
+    await submit(await closeVault(opts), provider);
+    expect(await provider.fetchAddressUTxOs(scripts.address)).toEqual([]);
+    expect(
+      (await provider.fetchAddressUTxOs(sponsor.address)).length,
+    ).toBeGreaterThan(sponsorBefore);
+  }, 900_000);
 });

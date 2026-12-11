@@ -1,5 +1,5 @@
-//// Tests for `weir/vault_logic`: Create, Deposit, Request, Admit and
-//// Settle.
+//// Tests for `weir/vault_logic`: Create, Deposit, Request, Admit,
+//// Settle, WindDown, Release and Close.
 
 use aiken/collection/list
 use aiken/fuzz
@@ -11,12 +11,12 @@ use cardano/transaction.{
 }
 use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
-  Admit, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
-  QueueRoot, Request, Senior, SettingsNft, Settle, StoredSettings, Tranche,
-  VaultParams, VaultSettings, VaultState, genesis_token_name, junior_token_name,
-  lovelace, position, queue_end, queue_node_key, queue_node_name,
-  queue_root_name, queue_unlinked, senior_token_name, share_token_name,
-  state_token_name,
+  Admit, Close, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
+  QueueRoot, Release, Request, Senior, SettingsNft, Settle, StoredSettings,
+  Tranche, VaultParams, VaultSettings, VaultState, WindDown, genesis_token_name,
+  junior_token_name, lovelace, position, queue_end, queue_node_key,
+  queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
+  share_token_name, state_token_name,
 }
 use weir/vault_logic.{
   Wiring, create, deposit, junior_floor_holds, payout_for, shares_for_deposit,
@@ -1750,5 +1750,363 @@ test prop_settle_rejects_short_payout(
       two_seniors(),
       [200_000_000, 100_000_000 + drift],
     ),
+  )
+}
+
+// ## WindDown
+
+fn wind_down_tx(p: VaultParams, from: Int) -> Transaction {
+  let old = funded_state()
+  Transaction {
+    ..logic_tx(),
+    inputs: [state_input(p, old)],
+    outputs: [state_output(p, VaultState { ..old, wound_down: True })],
+    validity_range: interval.between(from, from + 60_000),
+  }
+}
+
+test wind_down_after_maturity() {
+  validate(params(), wiring, WindDown, wind_down_tx(params(), maturity + 1))
+}
+
+test wind_down_rejects_before_maturity() fail {
+  validate(params(), wiring, WindDown, wind_down_tx(params(), maturity - 1))
+}
+
+/// The maturity path never reads Settings, so Settings `Close` cannot
+/// block it.
+test wind_down_after_maturity_needs_no_settings() {
+  validate(
+    admin_params(),
+    wiring,
+    WindDown,
+    wind_down_tx(admin_params(), maturity + 1),
+  )
+}
+
+test wind_down_on_settings_signal() {
+  let tx = wind_down_tx(admin_params(), now)
+  validate(
+    admin_params(),
+    wiring,
+    WindDown,
+    Transaction { ..tx, reference_inputs: [settings_ref(False, True)] },
+  )
+}
+
+test wind_down_rejects_settings_without_signal() fail {
+  let tx = wind_down_tx(admin_params(), now)
+  validate(
+    admin_params(),
+    wiring,
+    WindDown,
+    Transaction { ..tx, reference_inputs: [settings_ref(True, False)] },
+  )
+}
+
+test wind_down_rejects_twice() fail {
+  let old = VaultState { ..funded_state(), wound_down: True }
+  let tx = wind_down_tx(params(), maturity + 1)
+  validate(
+    params(),
+    wiring,
+    WindDown,
+    Transaction { ..tx, inputs: [state_input(params(), old)] },
+  )
+}
+
+test wind_down_rejects_other_change() fail {
+  let new = VaultState { ..funded_state(), wound_down: True, sponsor_locked: 0 }
+  let tx = wind_down_tx(params(), maturity + 1)
+  validate(
+    params(),
+    wiring,
+    WindDown,
+    Transaction { ..tx, outputs: [state_output(params(), new)] },
+  )
+}
+
+test wind_down_rejects_mint() fail {
+  let tx = wind_down_tx(params(), maturity + 1)
+  validate(
+    params(),
+    wiring,
+    WindDown,
+    Transaction {
+      ..tx,
+      mint: assets.from_asset(wiring.own, junior_token_name, 1),
+    },
+  )
+}
+
+// ## Release
+
+const locked = 100_000_000
+
+fn wound_down() -> VaultState {
+  VaultState { ..funded_state(), wound_down: True }
+}
+
+fn sponsor_shares(quantity: Int) -> Output {
+  Output {
+    address: sponsor,
+    value: assets.from_lovelace(1_500_000)
+      |> assets.add(wiring.own, junior_token_name, quantity),
+    datum: NoDatum,
+    reference_script: None,
+  }
+}
+
+fn release_tx(old: VaultState) -> Transaction {
+  Transaction {
+    ..logic_tx(),
+    inputs: [state_input(params(), old)],
+    outputs: [
+      state_output(params(), VaultState { ..old, sponsor_locked: 0 }),
+      sponsor_shares(old.sponsor_locked),
+    ],
+    mint: assets.from_asset(wiring.own, junior_token_name, old.sponsor_locked),
+  }
+}
+
+test release_mints_lock_to_sponsor() {
+  validate(params(), wiring, Release, release_tx(wound_down()))
+}
+
+test release_rejects_before_wind_down() fail {
+  validate(params(), wiring, Release, release_tx(funded_state()))
+}
+
+test release_rejects_while_deployed() fail {
+  let old = VaultState {
+    ..wound_down(),
+    deployed: [Pair(#"0a0a", 100_000_000)],
+  }
+  validate(params(), wiring, Release, release_tx(old))
+}
+
+test release_rejects_nothing_locked() fail {
+  let old = VaultState {
+    ..wound_down(),
+    junior_shares: 300_000_000,
+    sponsor_locked: 0,
+  }
+  validate(params(), wiring, Release, release_tx(old))
+}
+
+test release_rejects_shares_elsewhere() fail {
+  let tx = release_tx(wound_down())
+  expect [state, paid] = tx.outputs
+  let paid = Output { ..paid, address: owner }
+  validate(
+    params(),
+    wiring,
+    Release,
+    Transaction { ..tx, outputs: [state, paid] },
+  )
+}
+
+test release_rejects_extra_shares() fail {
+  let tx = release_tx(wound_down())
+  expect [state, _] = tx.outputs
+  validate(
+    params(),
+    wiring,
+    Release,
+    Transaction {
+      ..tx,
+      outputs: [state, sponsor_shares(locked + 1)],
+      mint: assets.from_asset(wiring.own, junior_token_name, locked + 1),
+    },
+  )
+}
+
+test release_rejects_lock_kept() fail {
+  let old = wound_down()
+  let tx = release_tx(old)
+  expect [_, paid] = tx.outputs
+  validate(
+    params(),
+    wiring,
+    Release,
+    Transaction { ..tx, outputs: [state_output(params(), old), paid] },
+  )
+}
+
+test release_rejects_book_change() fail {
+  let old = wound_down()
+  let tx = release_tx(old)
+  expect [_, paid] = tx.outputs
+  let new = VaultState {
+    ..old,
+    sponsor_locked: 0,
+    junior_shares: old.junior_shares - locked,
+  }
+  validate(
+    params(),
+    wiring,
+    Release,
+    Transaction { ..tx, outputs: [state_output(params(), new), paid] },
+  )
+}
+
+// ## Close
+
+fn closed_book() -> VaultState {
+  VaultState {
+    ..fresh_state(),
+    junior_shares: 0,
+    junior_value: 0,
+    sponsor_locked: 0,
+    wound_down: True,
+  }
+}
+
+fn close_inputs(state: VaultState) -> List<Input> {
+  [
+    state_input(params(), state),
+    queue_input(empty_root(Senior), 1),
+    queue_input(empty_root(Junior), 2),
+    genesis_ref(),
+  ]
+}
+
+fn lovelace_in(inputs: List<Input>) -> Int {
+  list.foldl(inputs, 0, fn(i, sum) { sum + assets.lovelace_of(i.output.value) })
+}
+
+fn close_payment(amount: Int) -> Output {
+  Output {
+    address: sponsor,
+    value: assets.from_lovelace(amount),
+    datum: InlineDatum(wiring.state_policy),
+    reference_script: None,
+  }
+}
+
+fn close_burn() -> assets.Assets {
+  assets.from_asset(wiring.state_policy, state_token_name, -1)
+    |> assets.add(wiring.own, genesis_token_name, -1)
+    |> assets.add(wiring.own, queue_root_name(Senior), -1)
+    |> assets.add(wiring.own, queue_root_name(Junior), -1)
+}
+
+fn close_tx(state: VaultState) -> Transaction {
+  let inputs = close_inputs(state)
+  Transaction {
+    ..logic_tx(),
+    inputs,
+    outputs: [close_payment(lovelace_in(inputs))],
+    mint: close_burn(),
+  }
+}
+
+test close_empty_vault() {
+  validate(params(), wiring, Close, close_tx(closed_book()))
+}
+
+test close_rejects_before_wind_down() fail {
+  validate(
+    params(),
+    wiring,
+    Close,
+    close_tx(VaultState { ..closed_book(), wound_down: False }),
+  )
+}
+
+test close_rejects_outstanding_shares() fail {
+  let state = VaultState { ..closed_book(), junior_shares: 1, junior_value: 1 }
+  validate(params(), wiring, Close, close_tx(state))
+}
+
+/// Value left with no shares must not go to the sponsor.
+test close_rejects_value_without_shares() fail {
+  let state = VaultState { ..closed_book(), senior_value: 5 }
+  validate(params(), wiring, Close, close_tx(state))
+}
+
+test close_rejects_unburned_state() fail {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      mint: assets.add(tx.mint, wiring.state_policy, state_token_name, 1),
+    },
+  )
+}
+
+test close_rejects_missing_genesis() fail {
+  let tx = close_tx(closed_book())
+  expect [state, senior, junior, _] = tx.inputs
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      inputs: [state, senior, junior],
+      mint: assets.add(tx.mint, wiring.own, genesis_token_name, 1),
+    },
+  )
+}
+
+test close_rejects_linked_root() fail {
+  let tx = close_tx(closed_book())
+  expect [state, _, junior, genesis] = tx.inputs
+  let senior = queue_input(relink(empty_root(Senior), link_to(unlinked_a())), 1)
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction { ..tx, inputs: [state, senior, junior, genesis] },
+  )
+}
+
+test close_rejects_vault_output() fail {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction { ..tx, outputs: list.concat(tx.outputs, [genesis_output()]) },
+  )
+}
+
+test close_rejects_short_payment() fail {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction { ..tx, outputs: [close_payment(lovelace_in(tx.inputs) - 1)] },
+  )
+}
+
+/// Untagged, one payment could satisfy the Close of two vaults with
+/// the same sponsor.
+test close_rejects_untagged_payment() fail {
+  let tx = close_tx(closed_book())
+  let paid = Output { ..close_payment(lovelace_in(tx.inputs)), datum: NoDatum }
+  validate(params(), wiring, Close, Transaction { ..tx, outputs: [paid] })
+}
+
+test close_rejects_payment_elsewhere() fail {
+  let tx = close_tx(closed_book())
+  let paid = Output { ..close_payment(lovelace_in(tx.inputs)), address: owner }
+  validate(params(), wiring, Close, Transaction { ..tx, outputs: [paid] })
+}
+
+/// Only Close may burn the state NFT.
+test settle_rejects_state_burn() fail {
+  let tx = settle_seniors()
+  validate_settle(
+    Senior,
+    Transaction {
+      ..tx,
+      mint: assets.add(tx.mint, wiring.state_policy, state_token_name, -1),
+    },
   )
 }

@@ -338,7 +338,7 @@ export async function launchSettings(
  * and apply, but `VaultSettings` grows with the adapter list, and a
  * proposal holds two values. The validator allows the lovelace to grow.
  */
-async function fundSettingsOutput(
+export async function fundSettingsOutput(
   parts: PartEntry[],
   fetcher: IFetcher,
 ): Promise<PartEntry[]> {

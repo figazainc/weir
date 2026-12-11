@@ -17,12 +17,12 @@ use cardano/transaction.{
 }
 use weir/settings
 use weir/types.{
-  Admit, Create, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
-  QueueRoot, Request, Senior, Settle, Tranche, VaultAction, VaultParams,
-  VaultState, bps_denominator, genesis_token_name, is_payable_address,
-  is_request_time, params_are_valid, position, queue_end, queue_node_key,
-  queue_node_name, queue_root_name, queue_unlinked, share_token_name,
-  sorts_before, state_token_name,
+  Admit, Close, Create, Deposit, Junior, QueueElement, QueueEntry, QueueLink,
+  QueueNode, QueueRoot, Release, Request, Senior, Settle, Tranche, VaultAction,
+  VaultParams, VaultState, WindDown, bps_denominator, genesis_token_name,
+  is_payable_address, is_request_time, junior_token_name, params_are_valid,
+  position, queue_end, queue_node_key, queue_node_name, queue_root_name,
+  queue_unlinked, share_token_name, sorts_before, state_token_name,
 }
 
 /// Script hashes the vault logic is wired to. All are parameters of
@@ -50,9 +50,8 @@ pub fn logic_runs(tx: Transaction, own: ScriptHash) -> Bool {
   pairs.has_key(tx.withdrawals, Script(own))
 }
 
-/// Check `action` against `tx`. Only Create may mint the state NFT;
-/// every other transition requires that no state NFT is minted or
-/// burned.
+/// Check `action` against `tx`. Only Create may mint the state NFT and
+/// only Close may burn it; every other transition leaves it alone.
 ///
 /// No transition may withdraw `vault_stake` rewards: they are vault
 /// yield, and only Harvest (not yet built) may credit them to the
@@ -65,19 +64,20 @@ pub fn validate(
 ) -> Bool {
   and {
     !pairs.has_key(tx.withdrawals, Script(wiring.stake_script)),
+    mints(tx, wiring.state_policy) == when action is {
+      Create -> [Pair(state_token_name, 1)]
+      Close -> [Pair(state_token_name, -1)]
+      _ -> []
+    },
     when action is {
       Create -> create(params, wiring, tx)
-      _ -> and {
-          mints(tx, wiring.state_policy) == [],
-          when action is {
-            Deposit { tranche } -> deposit(params, wiring, tranche, tx)
-            Request { tranche, seed } ->
-              request(params, wiring, tranche, seed, tx)
-            Admit { tranche } -> admit(wiring, tranche, tx)
-            Settle { tranche } -> settle(params, wiring, tranche, tx)
-            Create -> False
-          },
-        }
+      Deposit { tranche } -> deposit(params, wiring, tranche, tx)
+      Request { tranche, seed } -> request(params, wiring, tranche, seed, tx)
+      Admit { tranche } -> admit(wiring, tranche, tx)
+      Settle { tranche } -> settle(params, wiring, tranche, tx)
+      WindDown -> wind_down(params, wiring, tx)
+      Release -> release(params, wiring, tx)
+      Close -> close(wiring, tx)
     },
   }
 }
@@ -199,6 +199,138 @@ fn deposits_open(
     !state.wound_down,
     interval.is_entirely_before(tx.validity_range, params.maturity),
   }
+}
+
+// ## Wind-down
+
+/// Latch `wound_down`. Permissionless. Allowed once `maturity` has
+/// passed, or while Settings signals `wind_down`. The maturity path
+/// never reads Settings, so Settings `Close` cannot block it. Only
+/// `wound_down` changes; latching twice is rejected, so no one can
+/// spend the state UTxO for nothing.
+pub fn wind_down(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
+  expect [input] = vault_inputs(tx, wiring)
+  expect [output] = vault_outputs(tx, wiring)
+  let old = state_from_input(input, wiring)
+  let new = state_from_output(output, params, wiring)
+  and {
+    !old.wound_down,
+    new == VaultState { ..old, wound_down: True },
+    mints(tx, wiring.own) == [],
+    or {
+      interval.is_entirely_after(tx.validity_range, params.maturity),
+      when params.settings is {
+        None -> False
+        Some(nft) -> settings.read(tx, nft).wind_down
+      },
+    },
+  }
+}
+
+/// Mint the sponsor's locked junior shares to `sponsor`. Permissionless.
+/// Allowed once wound down with nothing deployed: no further loss is
+/// possible, so the lock protects no one. The book does not change
+/// (`junior_shares` already counts the lock). The sponsor then exits
+/// through the queue like any junior.
+///
+/// Outputs, in order: state, then the sponsor's shares (exactly those
+/// tokens, no datum).
+pub fn release(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
+  expect [input] = vault_inputs(tx, wiring)
+  expect [state_output, paid, ..] = tx.outputs
+  let old = state_from_input(input, wiring)
+  let new = state_from_output(state_output, params, wiring)
+  let shares = assets.from_asset(
+    wiring.own,
+    junior_token_name,
+    old.sponsor_locked,
+  )
+  and {
+    old.wound_down,
+    old.deployed == [],
+    old.sponsor_locked > 0,
+    new == VaultState { ..old, sponsor_locked: 0 },
+    vault_outputs(tx, wiring) == [state_output],
+    mints(tx, wiring.own) == [Pair(junior_token_name, old.sponsor_locked)],
+    paid.address == old.sponsor,
+    assets.without_lovelace(paid.value) == shares,
+    paid.datum == NoDatum,
+    paid.reference_script == None,
+  }
+}
+
+/// Burn the state NFT, both roots and the genesis marker, and pay all
+/// their lovelace to `sponsor`. Permissionless. Allowed only once
+/// wound down with the whole book at zero: no shares (so no queue node
+/// or wallet holds a claim), no value, nothing deployed.
+///
+/// Requiring zero value too (not only zero shares) is deliberate: value
+/// left with no shares must not go to the sponsor. Such a vault never
+/// closes; only the sponsor's lovelace stays locked.
+///
+/// The sponsor payment is `outputs[0]`, tagged with an inline datum
+/// holding the state policy, so one output cannot satisfy the Close of
+/// two vaults with the same sponsor (double satisfaction).
+pub fn close(wiring: Wiring, tx: Transaction) -> Bool {
+  let inputs = vault_inputs(tx, wiring)
+  let (state_inputs, others) = list.partition(inputs, is_state_input(_, wiring))
+  expect [state_input] = state_inputs
+  let (genesis_inputs, root_inputs) = list.partition(
+    others,
+    fn(i) {
+      assets.quantity_of(i.output.value, wiring.own, genesis_token_name) == 1
+    },
+  )
+  expect [genesis_input] = genesis_inputs
+  // Each must hold its own root token (`element_from_input`).
+  let roots = list.map(root_inputs, element_from_input(_, wiring))
+  let is_empty = fn(tranche) {
+    list.any(
+      roots,
+      fn(e) {
+        when e is {
+          QueueRoot { tranche: t, next, .. } ->
+            t == tranche && next == queue_end
+          _ -> False
+        }
+      },
+    )
+  }
+  let state = state_from_input(state_input, wiring)
+  let lovelace = list.foldl(
+    inputs,
+    0,
+    fn(i, sum) { sum + assets.lovelace_of(i.output.value) },
+  )
+  expect [paid, ..] = tx.outputs
+  and {
+    state.wound_down,
+    state.senior_shares == 0,
+    state.junior_shares == 0,
+    state.senior_value == 0,
+    state.junior_value == 0,
+    state.sponsor_locked == 0,
+    state.deployed == [],
+    list.length(roots) == 2,
+    is_empty(Senior),
+    is_empty(Junior),
+    is_genesis_output(genesis_input.output, wiring),
+    vault_outputs(tx, wiring) == [],
+    mints(tx, wiring.own) == [
+      Pair(genesis_token_name, -1),
+      Pair(queue_root_name(Senior), -1),
+      Pair(queue_root_name(Junior), -1),
+    ],
+    paid.address == state.sponsor,
+    assets.without_lovelace(paid.value) == assets.zero,
+    assets.lovelace_of(paid.value) >= lovelace,
+    paid.datum == InlineDatum(wiring.state_policy),
+    paid.reference_script == None,
+  }
+}
+
+fn is_state_input(input: Input, wiring: Wiring) -> Bool {
+  assets.quantity_of(input.output.value, wiring.state_policy, state_token_name) == 1
 }
 
 // ## Request

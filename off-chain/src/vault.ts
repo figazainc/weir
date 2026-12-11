@@ -250,6 +250,9 @@ export const requestAction = (t: Tranche, seed: OutRef): Data =>
   mConStr2([trancheData(t), outputRefToData(seed)]);
 export const admitAction = (t: Tranche): Data => mConStr3([trancheData(t)]);
 export const settleAction = (t: Tranche): Data => mConStr(4, [trancheData(t)]);
+export const windDownAction = (): Data => mConStr(5, []);
+export const releaseAction = (): Data => mConStr(6, []);
+export const closeAction = (): Data => mConStr(7, []);
 
 const VOID = mConStr0([]);
 
@@ -990,6 +993,160 @@ export async function settleQueue(
   ];
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, paid, amounts };
+}
+
+// ## Wind-down
+
+/** Validity window of WindDown, Release and Close. */
+export const LIFECYCLE_TTL_MS = 180_000;
+
+type LifecycleInput = SettingsInput & {
+  scripts: VaultScripts;
+  params: VaultParams;
+  now?: number;
+};
+
+async function lifecycleStart(input: LifecycleInput) {
+  const networkId = networkConfig(input.network).networkId;
+  const current = await readVault(input.provider, input.scripts, networkId);
+  if (current === undefined) throw new Error("Vault state UTxO not found");
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const from = slotStart(
+    builder,
+    input.now ?? (await chainTime(input.provider)),
+  );
+  return { current, builder, from, networkId };
+}
+
+const spendVaultUtxo = (scripts: VaultScripts, utxo: UTxO) =>
+  spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+
+/**
+ * Build WindDown: latch `wound_down`. After `maturity` nothing else is
+ * needed; before it, the vault's Settings must signal `wind_down`.
+ */
+export async function windDownVault(
+  input: LifecycleInput & { settings?: SettingsRef },
+): Promise<BuiltTx> {
+  const { scripts, params } = input;
+  const { current, builder, from } = await lifecycleStart(input);
+  if (current.state.woundDown) throw new Error("Already wound down");
+  const matured = from > Number(params.maturity);
+  let settingsUtxo: UTxO | undefined;
+  if (!matured) {
+    if (params.settings === null || input.settings === undefined)
+      throw new Error("Before maturity, wind-down needs the Settings signal");
+    settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
+    if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
+  }
+  return builder.build(
+    [
+      spendVaultUtxo(scripts, current.utxo),
+      vaultLogic(scripts, windDownAction()),
+      stateOutput(scripts, params, { ...current.state, woundDown: true }),
+      settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
+      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+    ],
+    { payer: input.wallet },
+  );
+}
+
+/**
+ * Build Release: mint the sponsor's locked junior shares to the
+ * sponsor. Once wound down with nothing deployed.
+ */
+export async function releaseSponsorLock(
+  input: LifecycleInput,
+): Promise<BuiltTx> {
+  const { scripts, params } = input;
+  const { current, builder, from } = await lifecycleStart(input);
+  const old = current.state;
+  if (!old.woundDown) throw new Error("Not wound down");
+  if (old.deployed.length > 0) throw new Error("Capital still deployed");
+  if (old.sponsorLocked === 0n) throw new Error("Nothing locked");
+  const unit = scripts.vaultHash + SHARE_TOKEN.junior;
+  const paid = (lovelace: bigint) =>
+    output({ address: old.sponsor, value: { lovelace, [unit]: old.sponsorLocked } });
+  const lovelace = await fixedPointMinUtxo(input.provider, paid);
+  return builder.build(
+    [
+      spendVaultUtxo(scripts, current.utxo),
+      mint.plutus({
+        script: scripts.vault,
+        redeemer: { data: VOID },
+        assets: { [SHARE_TOKEN.junior]: old.sponsorLocked },
+      }),
+      vaultLogic(scripts, releaseAction()),
+      // Positional: state, then the sponsor's shares.
+      stateOutput(scripts, params, { ...old, sponsorLocked: 0n }),
+      paid(lovelace),
+      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+    ],
+    { payer: input.wallet },
+  );
+}
+
+/**
+ * Build Close: burn the state NFT, both roots and the genesis marker,
+ * paying all their lovelace to the sponsor (`outputs[0]`, tagged with
+ * the state policy). Only once every claim is paid.
+ */
+export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
+  const { scripts } = input;
+  const { current, builder, from, networkId } = await lifecycleStart(input);
+  const s = current.state;
+  if (!s.woundDown) throw new Error("Not wound down");
+  if (
+    s.seniorShares + s.juniorShares + s.seniorValue + s.juniorValue !== 0n ||
+    s.deployed.length > 0
+  )
+    throw new Error("Claims remain; the vault cannot close");
+  const senior = await readQueue(input.provider, scripts, "senior", networkId);
+  const junior = await readQueue(input.provider, scripts, "junior", networkId);
+  const genesis = (
+    await input.provider.fetchAddressUTxOs(
+      scripts.address,
+      scripts.vaultHash + GENESIS_TOKEN,
+    )
+  )[0];
+  if (genesis === undefined) throw new Error("Genesis marker not found");
+  const utxos = [current.utxo, senior.root.utxo, junior.root.utxo, genesis];
+  const lovelace = utxos.reduce(
+    (sum, u) =>
+      sum +
+      BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? 0),
+    0n,
+  );
+  return builder.build(
+    [
+      ...utxos.map((u) => spendVaultUtxo(scripts, u)),
+      mint.plutus({
+        script: scripts.state,
+        redeemer: { data: VOID },
+        assets: { [STATE_TOKEN]: -1n },
+      }),
+      mint.plutus({
+        script: scripts.vault,
+        redeemer: { data: VOID },
+        assets: {
+          [GENESIS_TOKEN]: -1n,
+          [queueRootName("senior")]: -1n,
+          [queueRootName("junior")]: -1n,
+        },
+      }),
+      vaultLogic(scripts, closeAction()),
+      output({
+        address: s.sponsor,
+        value: { lovelace },
+        datum: { type: "inline", data: scripts.statePolicy },
+      }),
+      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+    ],
+    { payer: input.wallet },
+  );
 }
 
 // ## Decoding

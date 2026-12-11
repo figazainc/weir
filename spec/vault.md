@@ -1,10 +1,7 @@
 # Weir vault protocol
 
-> **Status: draft.** Create, Deposit, Request and Settle are implemented
-> (`on-chain/validators/`). **The code lags this spec:** its Request
-> appends at the tail directly; unlinked nodes, Admit, `admit_delay`
-> and position links are not built yet. Items marked **Open** are
-> undecided; items marked **Proposed** are a default pending review.
+> **Status: draft.** Unresolved points are listed under *Open
+> questions*.
 
 ## Overview
 
@@ -69,7 +66,7 @@ Settings instance. The admin can never move funds.
 | `maturity`           | Time. After it, anyone latches wind-down. Mandatory. |
 | `junior_notice`      | Time a junior entry waits after insertion before it can be paid. |
 | `max_validity_width` | Widest validity range accepted on a request transaction. |
-| `admit_delay`        | Minimum age of a node before Settle may pay it. **Proposed:** a few minutes. |
+| `admit_delay`        | Minimum age of a node before Settle may pay it. A few minutes. |
 | `max_deployed_entries` | Most adapters holding principal at once (bounds the state datum). |
 | `seed`               | One-shot `OutputReference` for the vault state NFT. |
 
@@ -92,16 +89,15 @@ Settings checks the admin with
 `contracts_library/authorization.is_authorized`:
 - a key credential needs its signature;
 - a script credential (native M-of-N multisig) must approve through a
-  withdraw-0 withdrawal.
-
-**Open:** check on devnet that a native-script stake credential
-registers and approves as `is_authorized` expects.
+  withdraw-0 withdrawal. Its stake credential must be registered.
 
 ## Assets
 
 - **Vault state NFT.** Policy `vault_state`, asset name `state`.
   One-shot, minted from `seed`. Authenticates the vault state UTxO.
-  Never leaves the vault address.
+  Never leaves the vault address; burned by Close. `vault_state`
+  accepts any burn of it: burning needs its UTxO spent, and only
+  Close allows that.
 - **Share tokens.** Policy `vault`, asset names `senior` and `junior`.
   Fungible. Every mint or burn under the `vault` policy is checked as
   a whole: the exact set of names and quantities.
@@ -235,8 +231,7 @@ drains, and every transition, exits included, would fail. So:
 - the datum is **bounded**: `deployed` holds at most
   `max_deployed_entries` entries (enforced by Deploy), and every
   other field has a fixed shape. Integer widths still need a bound
-  (share counts can grow if a tranche's price collapses); decided
-  with Deploy (plan step 6);
+  (see *Open questions*);
 - Create funds `min_utxo` for the **largest** datum, plus a margin,
   computed off-chain. A script cannot read protocol parameters, so
   this is checked when the vault is verified, not on-chain.
@@ -421,7 +416,7 @@ depends on its own:
    address with any datum, since creating an output runs no script.
    Such a state has no queue roots, so deposits into it could never
    exit. Deposit therefore requires the genesis marker, which only
-   Create mints (review finding F4). Burning comes with wind-down.
+   Create mints. Only Close burns it.
 2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
    through the state NFT (see *Staking*).
 3. `vault(params, state_policy, stake_script)`. Create checks that
@@ -471,10 +466,9 @@ vault's governance weight.
 `withdraw_zero.accept_registration` is not used here, because this
 credential must also accept delegation certificates.
 
-**Open:** verify on devnet that withdrawals from a script stake
-credential delegated to Always Abstain are accepted. Conway rejects
-withdrawals from credentials with no DRep delegation
-(`cips/CIP-0181`).
+Conway rejects reward withdrawals from credentials with no DRep
+delegation (`cips/CIP-0181`); Always Abstain is assumed to satisfy
+that (see *Open questions*).
 
 ADA deployed to a lending protocol is staked under that protocol's
 credential, not ours.
@@ -511,13 +505,11 @@ excluded. Supporting them would need a "funds in flight" state in the
 accounting identity, plus a new stall mode (a batcher that never
 fills).
 
-**Testing.** Adapters are tested against a **fake lending protocol**
-we write for devnet and testnet. It is direct-interaction and keeps
-its state in an NFT-authenticated UTxO, and tests can force losses
-and liquidity shortages with it. It is test-only and never
+**Fake protocol.** A test-only lending protocol meeting the rules
+above, able to force losses and liquidity shortages. Never
 allow-listed on mainnet.
 
-**Open:** the first real protocol.
+The first real protocol is an open question.
 
 ## Transactions
 
@@ -619,8 +611,8 @@ Links a run of unlinked nodes into T's list after one anchor.
   links hold exact positions: Create starts each list empty, Admit
   splices a sorted run after a reachable anchor, and Settle removes
   a prefix. Settle relies on this when it walks from the root.
-- **Proposed:** one anchor per transaction; the batch limit `k` is
-  set from execution budget benchmarks (Open questions 9).
+- One anchor per transaction. The batch limit `k` comes from
+  execution budget benchmarks.
 
 ### Settle (permissionless)
 
@@ -692,10 +684,11 @@ Links a run of unlinked nodes into T's list after one anchor.
   removed from Settings `adapters`.
 - Allowed when the reserve is short of the queue or the reserve
   floor, or after wind-down.
-- **Proposed:** recall order by adapter, deterministic.
+- Recall order is fixed: by adapter hash.
 - Allowed while paused and after Settings `Close`.
 - Gains above principal are split by the `yield` script.
-- Losses: **Open**, tabled (realised vs mark-to-market).
+- Losses are recognised when realised, on recall (see *Open
+  questions*).
 - If the protocol has no liquidity, the vault is **stalled**: the
   queue order is kept and settlement resumes when liquidity returns.
 
@@ -706,35 +699,55 @@ Links a run of unlinked nodes into T's list after one anchor.
   by exactly that amount.
 - The `yield` script splits it between tranches, like any other
   realised yield.
-- **Proposed:** keepers harvest every epoch. Rewards arrive about two
+- Keepers harvest every epoch. Rewards arrive about two
   epochs after they are earned, so a late depositor shares in some
   earlier rewards; harvesting often keeps that small.
 - Allowed while paused, after wind-down and after Settings `Close`.
 
 ### Wind-down
 
-- Latched when `wind_down` is seen in Settings, or by anyone once
-  `maturity` has passed. Irreversible.
+- **WindDown** (permissionless). Latches `wound_down`, irreversibly.
+  Allowed once the validity range lies entirely after `maturity`
+  (never reads Settings, so Settings `Close` cannot block it), or
+  while Settings signals `wind_down`. Only `wound_down` changes; the
+  state must not already be wound down, so no one can spend the state
+  UTxO for nothing.
 - Deposits close. Every adapter is recalled. The queue drains seniors,
-  then juniors.
-- **Release** (permissionless). Allowed once `wound_down` and
-  `deployed` is empty: no further loss is possible, so the lock
-  protects no one. Mints the `sponsor_locked` junior shares to the
-  `sponsor` address and sets `sponsor_locked = 0`; nothing else
-  changes. The sponsor then exits through the queue like any junior,
-  behind seniors and earlier juniors. Paying the sponsor directly
-  instead would let them jump ahead of waiting seniors.
-- **Close** (permissionless). Allowed only once `senior_shares == 0`
-  and `junior_shares == 0`: every claim has been paid. Burns the
-  state NFT, both roots and the genesis marker, and returns all their
-  lovelace to `sponsor`. Empty queues are not enough: shares still
-  held in wallets, and unlinked requests, are claims on the reserve.
+  then juniors; the junior floor and notice period no longer apply.
+- **Release** (permissionless). Allowed once `wound_down`,
+  `deployed` is empty and `sponsor_locked > 0`: no further loss is
+  possible, so the lock protects no one. Mints exactly
+  `sponsor_locked` junior shares and sets `sponsor_locked = 0`;
+  nothing else changes (`junior_shares` already counts the lock).
+  Outputs, in order: the state, then the sponsor's shares at
+  `sponsor` (exactly those tokens, no datum). The sponsor then exits
+  through the queue like any junior, behind seniors and earlier
+  juniors. Paying the sponsor directly instead would let them jump
+  ahead of waiting seniors.
+- **Close** (permissionless). Allowed only once wound down with the
+  whole book at zero: both tranches' shares *and* values,
+  `sponsor_locked` and `deployed`. Empty queues are not enough:
+  shares still held in wallets, and unlinked requests, are claims on
+  the reserve.
+  - Spends exactly the state, both roots (each with
+    `next = queue_end`) and the genesis UTxO; no `vault` output.
+  - Burns exactly the state NFT, both root tokens and the genesis
+    marker.
+  - `outputs[0]` pays `sponsor` at least all their lovelace, with no
+    tokens and an inline datum holding the state policy. The tag
+    stops one output satisfying the Close of two vaults with the same
+    sponsor (double satisfaction). A script `sponsor` must accept that
+    datum.
 - **Accepted residual risk.** If any holder never redeems, the vault
   never closes and the sponsor's min-UTxO lovelace in the state,
   roots and genesis UTxOs (a few ADA) stays locked for good. The
   holder's claim stays redeemable for good. No holder's funds are
   ever at risk. A deadline that cancels unredeemed claims was
   rejected: it would break the deterministic-withdrawal promise.
+- **Accepted residual risk.** Value left in a tranche with no shares
+  (possible through Harvest) also blocks
+  Close for good, with the same consequence. Close never pays such
+  value to the sponsor.
 
 ## Junior exits
 
@@ -749,7 +762,7 @@ instead:
 Purpose: a junior who sees a loss coming cannot leave at once. If the
 loss is recognised within `junior_notice`, the junior still bears
 it. How well this protects seniors depends on when losses are
-recognised (Open questions 1).
+recognised (see *Open questions*).
 
 Requests are irrevocable, so a junior cannot queue early and keep a
 running notice period as a free option.
@@ -759,8 +772,8 @@ the senior list is empty. One actor can keep it non-empty by cycling
 a senior deposit through request, payout and re-deposit; the capital
 comes back each round, so the cost is fees. Juniors then wait until
 wind-down closes deposits, after which the senior list drains in
-finite time. Worst case: until `maturity`. Accepted for v1; the
-alternatives are Future work 18 and 19.
+finite time. Worst case: until `maturity`. Accepted for v1;
+alternatives are listed under *Future work*.
 
 ## Invariants
 
@@ -822,111 +835,96 @@ scope for our audit.
 
 ## Open questions
 
-Every item marked **Open** or **Proposed** above is listed here. Each
-entry says why it matters and which options are on the table.
-
 ### Decisions needed
 
-1. **When does a loss count?** (*Recall*, *Invariants* 5)
-   Losses must reduce `junior_value` before `senior_value`, but the
-   spec does not say *when* a loss is recognised.
+1. **When does a loss count?** (*Recall*, *Invariants*) Losses must
+   reduce `junior_value` before `senior_value`; the question is when
+   a loss is recognised.
    - *Realised:* only when a position is recalled for less than its
-     principal. Robust, but slow: depositors can exit at the old
-     share price before a known loss is booked.
+     principal. Robust, but depositors can exit at the old share
+     price before a known loss is booked.
    - *Mark-to-market:* re-value positions through their adapters on
      every settlement. Fair, but the price read at settlement time
      can be manipulated.
-   Tabled. The first milestone and `docs/lifecycle.txt` assume
-   realised.
+   v1 assumes realised.
 
-2. **Which real lending protocol comes first?** (*Adapters*)
-   It must meet the admission rule: direct-interaction, state in an
-   NFT-authenticated UTxO, script-owned positions, ADA value
-   computable from that state. Ideally it also has a testnet
-   deployment; until one is chosen, testnet uses the fake protocol.
-   Candidates must be checked against their current code, not
-   against memory.
+2. **Which real lending protocol comes first?** (*Adapters*) It must
+   be direct-interaction, keep its state in an NFT-authenticated
+   UTxO, allow script-owned positions, and make a position's ADA
+   value computable from that state.
 
-3. **Recall order.** (*Recall*) When several adapters hold positions,
-   recall them in a fixed order (e.g. by adapter hash). The order
-   must be deterministic so the queue's timing is predictable.
+3. **Staking rewards after Close.** (*Staking*, *Wind-down*) Close
+   burns the state NFT, after which `vault_stake`'s `withdraw` can
+   never run. Rewards accrued since the last Harvest, and any still
+   accruing, are stranded, and the registration deposit is never
+   refunded. Option: Close also withdraws the final rewards into the
+   sponsor payment or a last payout, and deregisters `vault_stake`.
 
-4. **Harvest cadence.** (*Harvest*) Keepers harvest staking rewards
-   every epoch. Rewards arrive about two epochs after they are earned,
-   so a depositor who joins just before a harvest shares in rewards
-   earned before they joined. Frequent harvests keep that small.
+4. **Integer width bound.** (*Vault state*) The state datum's size
+   bound needs a maximum width for share and value fields, which can
+   grow if a tranche's price collapses.
 
-5. **`VaultSettings` fields.** (*Settings*) A sketch; the final
-   layout comes with deployments and wind-down.
+### Defaults pending review
 
-6. **`admit_delay`.** (*Queue*, *Settle*) Every exit waits at least
-   this long, so it should be short; it must still give keepers and
-   owners time to link older nodes. Proposed: a few minutes, set from
-   observed Admit latency on testnet.
+5. **Recall order.** (*Recall*) By adapter hash.
+6. **Harvest cadence.** (*Harvest*) Every epoch.
+7. **`admit_delay`.** (*Queue*, *Settle*) A few minutes. Every exit
+   waits at least this long; keepers and owners need that time to
+   link older nodes.
+8. **`VaultSettings` layout.** (*Settings*) Final once Deploy exists.
+9. **Batch sizes.** (*Settle*, *Admit*) Nodes paid per Settle and
+   linked per Admit, from execution budget benchmarks.
 
-### To verify or work out
+### Assumptions to confirm
 
-7. **Native-script admin.** (*Parameters*) Check that an M-of-N
-   native-script credential registers and approves through the
-   library's `is_authorized` (a withdraw-0 withdrawal), as the
-   library expects.
+10. **Reward withdrawal under Always Abstain.** (*Staking*) Conway
+    rejects reward withdrawals from credentials not delegated to a
+    DRep (`cips/CIP-0181`). `vault_stake` delegates to Always Abstain;
+    that must be enough for Harvest to withdraw.
 
-8. **Reward withdrawal and DRep delegation.** (*Staking*) Conway
-   rejects reward withdrawals from credentials not delegated to a
-   DRep (`cips/CIP-0181`). Check that `vault_stake`, delegated to
-   *Always Abstain*, can withdraw rewards.
+### Future work (not in v1)
 
-9. **Maximum batch sizes.** (*Settle*, *Admit*) Nodes paid per
-    Settle and nodes linked per Admit, set from execution budget
-    benchmarks.
+11. **Asymmetric Settings timing.** (*Settings*) Risk-reducing
+    changes (pause, remove an adapter) take effect at once,
+    risk-adding ones after `apply_delay`. contracts-library Settings
+    applies one delay to every change, so this needs a library
+    feature or our own logic.
 
-### Future work (decided against for v1)
+12. **Admin rotation.** (*Settings*) The admin credentials are fixed
+    parameters of the Settings instance the vault pins. Rotating
+    means a new vault, or an M-of-N script that manages its own
+    signer set.
 
-10. **Asymmetric Settings timing.** (*Settings*) Risk-reducing changes
-   (pause, remove an adapter) would take effect at once, risk-adding
-   ones after `apply_delay`. contracts-library Settings applies one
-   delay to every change, so this needs a library feature or our own
-   logic.
+13. **`max_request` cap.** (*Settle*) Cap the size of one queue
+    entry, so one entry cannot hold up the queue for long. Splitting
+    does not change the holder's place in line.
 
-11. **Admin rotation.** (*Settings*) Unsupported: the admin
-    credentials are fixed parameters of the Settings instance the
-    vault pins. Rotating means a new vault, or an M-of-N script that
-    manages its own signer set.
+14. **Partial fills.** (*Settle*) Left out to keep the contract
+    simple.
 
-12. **`max_request` cap.** (*Settle*) Cap the size of one queue entry,
-    so a large holder splits a withdrawal across several entries and
-    one entry cannot hold up the queue for long. Splitting does not
-    change the holder's place in line.
+15. **Order/batcher-based lending protocols.** (*Adapters*) Need a
+    "funds in flight" state and a new stall mode.
 
-13. **Partial fills.** (*Settle*) Left out to keep the contract
-    simple. Revisit if testnet shows real stalls.
+16. **Open-ended vaults.** (*Settings*) `maturity` is mandatory so
+    that Settings `Close` cannot strand the sponsor lock. An
+    open-ended vault needs another answer, e.g. a guard script in
+    Settings' `apply_auth` slot that refuses `Close` until the vault
+    has wound down.
 
-14. **Order/batcher-based lending protocols.** (*Adapters*) Excluded.
-    Supporting them needs a "funds in flight" state and a new stall
-    mode.
+17. **Junior exit windows.** (*Junior exits*) Junior entries settle
+    only during fixed windows. A per-vault option alongside the
+    notice period.
 
-15. **Open-ended vaults.** (*Settings*) `maturity` is mandatory in v1,
-    so that Settings `Close` cannot strand the sponsor lock. An
-    open-ended vault would need another answer, e.g. a guard script
-    in Settings' `apply_auth` slot that refuses `Close` until the
-    vault has wound down.
-
-16. **Junior exit windows.** (*Junior exits*) Junior entries settle
-    only during fixed windows (e.g. the last week of each quarter).
-    Possible as a per-vault option alongside the notice period.
-
-17. **Juniors locked until maturity.** (*Junior exits*) The strongest
+18. **Juniors locked until maturity.** (*Junior exits*) The strongest
     buffer, with liquidity only by selling shares. Not viable as the
-    only rule, because vaults may be very long-lived; possible as a
-    per-vault option.
+    only rule, because vaults may be very long-lived; a per-vault
+    option.
 
-18. **Juniors wait only for earlier seniors.** (*Junior exits*) A
+19. **Juniors wait only for earlier seniors.** (*Junior exits*) A
     junior entry is payable when the senior list is empty or the
-    senior head was requested after it (the root link already holds
-    the head's position). Ends the starvation above. Cost: seniors
-    keep priority in value (the junior floor) but not in time.
+    senior head was requested after it. Ends starvation; seniors keep
+    priority in value (the junior floor) but not in time.
 
-19. **Maximum junior wait.** (*Junior exits*) Seniors first, but a
+20. **Maximum junior wait.** (*Junior exits*) Seniors first, but a
     junior entry older than a `max_junior_wait` parameter is payable
-    regardless. Bounds starvation; adds a parameter whose value sets
-    how close it behaves to v1 or to item 20.
+    regardless. Bounds starvation.
