@@ -1,7 +1,8 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<title>weir</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="./support.js"></script>
 </head>
@@ -17,11 +18,12 @@ a{color:inherit;text-decoration:none}
 a:hover{opacity:.7}
 input::placeholder{color:inherit;opacity:.45}
 input:focus{outline:none}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 </style>
 </helmet>
 <div data-screen-label="weir homepage" style="max-width:1280px;margin:0 auto;background:#0C0D10;color:#EDEEF2;font-family:'Schibsted Grotesk',sans-serif">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;padding:24px 56px;border-bottom:1px solid #262931">
-    <div style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 1080 1080" width="32" height="32" style="border-radius:8px;display:block"><rect width="1080" height="1080" fill="#9AA5FF"></rect><g transform="translate(539.8 745.5) scale(0.78)"><path d="M-67.07 0L-336.82 0L-450.96-526.82L-249.99-526.82L-199.75-154.14L-123.17-526.82L139.26-526.82L212.43-161.46L264.63-526.82L451.45-526.82L336.33 0L66.58 0L1.22-376.58L-67.07 0Z" fill="#C6F432"></path></g></svg><span style="font-weight:900;font-size:24px;letter-spacing:-.04em">weir</span></div>
+    <div style="display:flex;align-items:center;gap:10px"><svg aria-hidden="true" viewBox="0 0 1080 1080" width="32" height="32" style="border-radius:8px;display:block"><rect width="1080" height="1080" fill="#9AA5FF"></rect><g transform="translate(539.8 745.5) scale(0.78)"><path d="M-67.07 0L-336.82 0L-450.96-526.82L-249.99-526.82L-199.75-154.14L-123.17-526.82L139.26-526.82L212.43-161.46L264.63-526.82L451.45-526.82L336.33 0L66.58 0L1.22-376.58L-67.07 0Z" fill="#C6F432"></path></g></svg><span style="font-weight:900;font-size:24px;letter-spacing:-.04em">weir</span></div>
     <div style="display:flex;gap:36px;font-size:15px;color:#9A9DA8"><a href="#how">How it works</a><a href="#institutions">For institutions</a><a href="#">Docs</a><a href="#">GitHub</a></div>
     <div style="display:flex;gap:12px;align-items:center">
       <a href="#" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;border:1px solid #3A3E48">Try preprod demo</a>
@@ -35,7 +37,7 @@ input:focus{outline:none}
       <h1 style="margin:0;font-size:88px;line-height:.94;font-weight:900;letter-spacing:-.05em;text-wrap:balance">Structured funds,<br><span style="color:#C6F432">enforced on-chain.</span></h1>
       <p style="margin:0;font-size:20px;line-height:1.5;color:#B4B7C0;max-width:540px;text-wrap:pretty">weir divides a single pool into two tranches. The senior tranche is paid first and protected by a loss buffer. The junior tranche absorbs losses first and, in return, earns part of the senior tranche's yield. The split follows deposits, and the contract keeps junior above a set floor.</p>
       <div style="display:flex;gap:8px;max-width:540px;background:#16181D;border:1px solid #262931;border-radius:999px;padding:6px">
-        <input placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#EDEEF2;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
+        <label for="waitlist-email-top" class="sr-only">Email address</label><input id="waitlist-email-top" placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#EDEEF2;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
         <button onClick="{{ join }}" style="border:0;border-radius:999px;background:#EDEEF2;color:#0C0D10;font:700 15px 'Schibsted Grotesk',sans-serif;padding:14px 22px;cursor:pointer">{{ joinLabel }}</button>
       </div>
     </div>
@@ -133,7 +135,7 @@ input:focus{outline:none}
         <button onClick="{{ intInst }}" style="border:1px solid {{ intInstBd }};background:transparent;color:#0C0D10;border-radius:999px;padding:6px 14px;font:500 14px 'Schibsted Grotesk',sans-serif;cursor:pointer">Institution</button>
       </div>
       <div style="display:flex;gap:8px;background:#DADDE3;border-radius:999px;padding:6px">
-        <input placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#0C0D10;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
+        <label for="waitlist-email-bottom" class="sr-only">Email address</label><input id="waitlist-email-bottom" placeholder="Email address" style="flex:1;min-width:0;border:0;background:transparent;color:#0C0D10;font:16px 'Schibsted Grotesk',sans-serif;padding:0 18px">
         <button onClick="{{ join }}" style="border:0;border-radius:999px;background:#0C0D10;color:#EDEEF2;font:700 15px 'Schibsted Grotesk',sans-serif;padding:14px 22px;cursor:pointer">{{ joinLabel }}</button>
       </div>
     </div>
