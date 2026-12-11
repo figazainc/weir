@@ -112,6 +112,12 @@ registers and approves as `is_authorized` expects.
   node's 28-byte key (32 bytes, so no node name equals a root or
   share name). One per pending request, minted by Request and burned
   by Settle. Authenticate queue node UTxOs.
+- **Genesis marker.** Policy `vault`, asset name `genesis`. Minted
+  once, by Create, into its own UTxO at the vault address (no datum,
+  lovelace from the sponsor). No transition accepts it as an input,
+  so it is never spent. Deposit reads it as a reference input: proof
+  that Create ran (see *Script wiring*, step 1). Never spent, so the
+  reference never goes stale.
 - **Settings NFT.** From contracts-library. Authenticates the Settings
   UTxO. Read as a reference input.
 - **Adapter positions.** Protocol-specific UTxOs or tokens. They are
@@ -213,8 +219,9 @@ or in tranche values:
 
 | UTxO             | Funded by                 | Returned                     |
 |------------------|---------------------------|------------------------------|
-| Vault state      | Sponsor, at creation      | When wind-down completes     |
-| Queue root       | Sponsor, at creation      | When wind-down completes     |
+| Vault state      | Sponsor, at creation      | At Close                     |
+| Queue root       | Sponsor, at creation      | At Close                     |
+| Genesis marker   | Sponsor, at creation      | At Close                     |
 | Queue node       | Requester                 | Added to the payout          |
 | Adapter position | Deployed amount           | On recall (counts as principal) |
 
@@ -408,9 +415,13 @@ depends on its own:
 1. `vault_state(seed)`. Mints the state NFT once, by spending `seed`.
    The output holding it must have a script payment credential, and
    that script's withdraw handler must run in the same transaction.
-   Minted into a `vault` UTxO, this forces `vault`'s Create checks;
-   sent anywhere else, no vault ever accepts it. Burning comes with
-   wind-down.
+   Minted into a `vault` UTxO, this forces `vault`'s Create checks.
+   **It does not stop forgery on its own:** whoever spends `seed` can
+   mint the NFT into a script of their own, then send it to the vault
+   address with any datum, since creating an output runs no script.
+   Such a state has no queue roots, so deposits into it could never
+   exit. Deposit therefore requires the genesis marker, which only
+   Create mints (review finding F4). Burning comes with wind-down.
 2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
    through the state NFT (see *Staking*).
 3. `vault(params, state_policy, stake_script)`. Create checks that
@@ -515,13 +526,15 @@ UTxO to the exact `vault` address with the state NFT.
 
 ### Create
 
-- Spend `seed`. Mint the state NFT and both root tokens; nothing else
-  under the `vault` policy.
+- Spend `seed`. Mint the state NFT, both root tokens and the genesis
+  marker; nothing else under the `vault` policy.
 - `VaultParams` must pass `params_are_valid`.
 - No `vault` input is spent.
-- Exactly three `vault` outputs, in order: the state UTxO, the senior
-  root and the junior root, each at the exact vault address with no
-  reference script. Both roots start with `next = queue_end`.
+- Exactly four `vault` outputs, in order: the state UTxO, the senior
+  root, the junior root and the genesis UTxO, each at the exact vault
+  address with no reference script. Both roots start with
+  `next = queue_end`. The genesis UTxO holds the marker and lovelace
+  only, with no datum.
 - A sponsor commitment `c >= 0` is booked, not minted:
   `junior_shares = junior_value = sponsor_locked = c`. The state
   UTxO holds `c` of `asset` plus `min_utxo` lovelace.
@@ -534,6 +547,8 @@ UTxO to the exact `vault` address with the state NFT.
   `wound_down`, or unless the validity range ends before `maturity`.
 - Spends the state UTxO and recreates it; no other `vault` input or
   output.
+- Reads the genesis marker as a reference input. Without it the state
+  may be forged (see *Script wiring*, step 1).
 - Only `value_T` and `shares_T` change: `value_T` grows by the
   deposited `amount > 0`.
 - Mint exactly `floor(amount * shares_T / value_T)` T shares, which
@@ -702,10 +717,24 @@ Links a run of unlinked nodes into T's list after one anchor.
   `maturity` has passed. Irreversible.
 - Deposits close. Every adapter is recalled. The queue drains seniors,
   then juniors.
-- The sponsor lock is released last, after both lists are empty.
-- When wind-down completes, both roots are burned and their
-  `min_utxo` goes back to the sponsor with the state's (not yet
-  specified in detail; plan step 4).
+- **Release** (permissionless). Allowed once `wound_down` and
+  `deployed` is empty: no further loss is possible, so the lock
+  protects no one. Mints the `sponsor_locked` junior shares to the
+  `sponsor` address and sets `sponsor_locked = 0`; nothing else
+  changes. The sponsor then exits through the queue like any junior,
+  behind seniors and earlier juniors. Paying the sponsor directly
+  instead would let them jump ahead of waiting seniors.
+- **Close** (permissionless). Allowed only once `senior_shares == 0`
+  and `junior_shares == 0`: every claim has been paid. Burns the
+  state NFT, both roots and the genesis marker, and returns all their
+  lovelace to `sponsor`. Empty queues are not enough: shares still
+  held in wallets, and unlinked requests, are claims on the reserve.
+- **Accepted residual risk.** If any holder never redeems, the vault
+  never closes and the sponsor's min-UTxO lovelace in the state,
+  roots and genesis UTxOs (a few ADA) stays locked for good. The
+  holder's claim stays redeemable for good. No holder's funds are
+  ever at risk. A deadline that cancels unredeemed claims was
+  rejected: it would break the deterministic-withdrawal promise.
 
 ## Junior exits
 

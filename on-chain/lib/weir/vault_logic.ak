@@ -19,10 +19,10 @@ use weir/settings
 use weir/types.{
   Admit, Create, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
   QueueRoot, Request, Senior, Settle, Tranche, VaultAction, VaultParams,
-  VaultState, bps_denominator, is_payable_address, is_request_time,
-  params_are_valid, position, queue_end, queue_node_key, queue_node_name,
-  queue_root_name, queue_unlinked, share_token_name, sorts_before,
-  state_token_name,
+  VaultState, bps_denominator, genesis_token_name, is_payable_address,
+  is_request_time, params_are_valid, position, queue_end, queue_node_key,
+  queue_node_name, queue_root_name, queue_unlinked, share_token_name,
+  sorts_before, state_token_name,
 }
 
 /// Script hashes the vault logic is wired to. All are parameters of
@@ -84,21 +84,23 @@ pub fn validate(
 
 // ## Create
 
-/// Mint the state NFT into a new state UTxO with initial values, and
-/// the two queue roots, empty. A sponsor commitment is booked as locked
-/// junior shares, 1:1. Outputs, in order: state, senior root, junior
-/// root.
+/// Mint the state NFT into a new state UTxO with initial values, the
+/// two queue roots, empty, and the genesis marker. A sponsor commitment
+/// is booked as locked junior shares, 1:1. Outputs, in order: state,
+/// senior root, junior root, genesis.
 pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
-  expect [output, senior_root, junior_root] = vault_outputs(tx, wiring)
+  expect [output, senior_root, junior_root, genesis] = vault_outputs(tx, wiring)
   let state = state_from_output(output, params, wiring)
   and {
     params_are_valid(params),
     vault_inputs(tx, wiring) == [],
     mints(tx, wiring.state_policy) == [Pair(state_token_name, 1)],
     mints(tx, wiring.own) == [
+      Pair(genesis_token_name, 1),
       Pair(queue_root_name(Senior), 1),
       Pair(queue_root_name(Junior), 1),
     ],
+    is_genesis_output(genesis, wiring),
     is_empty_root(senior_root, wiring, Senior),
     is_empty_root(junior_root, wiring, Junior),
     state.senior_shares == 0,
@@ -110,6 +112,33 @@ pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     !state.wound_down,
     is_payable_address(state.sponsor),
   }
+}
+
+/// The genesis UTxO: at the vault address, holding the marker and
+/// lovelace only (the sponsor's), with no datum. No transition accepts
+/// it as an input, so it is never spent.
+fn is_genesis_output(output: Output, wiring: Wiring) -> Bool {
+  and {
+    output.address == vault_address(wiring),
+    assets.without_lovelace(output.value) == assets.from_asset(
+      wiring.own,
+      genesis_token_name,
+      1,
+    ),
+    output.datum == NoDatum,
+    output.reference_script == None,
+  }
+}
+
+/// True when a reference input holds the genesis marker. Only Create
+/// mints it, so this proves the vault was created by Create.
+fn genesis_is_referenced(tx: Transaction, wiring: Wiring) -> Bool {
+  list.any(
+    tx.reference_inputs,
+    fn(input) {
+      assets.quantity_of(input.output.value, wiring.own, genesis_token_name) == 1
+    },
+  )
 }
 
 fn is_empty_root(output: Output, wiring: Wiring, tranche: Tranche) -> Bool {
@@ -142,6 +171,9 @@ pub fn deposit(
     minted > 0,
     new == with_tranche(old, tranche, old_shares + minted, old_value + amount),
     mints(tx, wiring.own) == [Pair(share_token_name(tranche), minted)],
+    // F4: a forged state (NFT moved here outside Create) has no roots,
+    // so deposits into it could never exit.
+    genesis_is_referenced(tx, wiring),
     deposits_open(params, old, tx),
     when tranche is {
       Senior -> junior_floor_holds(params, new)

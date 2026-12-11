@@ -13,9 +13,10 @@ use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
   Admit, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
   QueueRoot, Request, Senior, SettingsNft, Settle, StoredSettings, Tranche,
-  VaultParams, VaultSettings, VaultState, junior_token_name, lovelace, position,
-  queue_end, queue_node_key, queue_node_name, queue_root_name, queue_unlinked,
-  senior_token_name, share_token_name, state_token_name,
+  VaultParams, VaultSettings, VaultState, genesis_token_name, junior_token_name,
+  lovelace, position, queue_end, queue_node_key, queue_node_name,
+  queue_root_name, queue_unlinked, senior_token_name, share_token_name,
+  state_token_name,
 }
 use weir/vault_logic.{
   Wiring, create, deposit, junior_floor_holds, payout_for, shares_for_deposit,
@@ -111,6 +112,26 @@ fn logic_tx() -> Transaction {
   }
 }
 
+fn genesis_output() -> Output {
+  Output {
+    address: vault_address(wiring),
+    value: assets.from_lovelace(1_500_000)
+      |> assets.add(wiring.own, genesis_token_name, 1),
+    datum: NoDatum,
+    reference_script: None,
+  }
+}
+
+fn genesis_ref() -> Input {
+  Input {
+    output_reference: OutputReference {
+      transaction_id: #"0303030303030303030303030303030303030303030303030303030303030303",
+      output_index: 3,
+    },
+    output: genesis_output(),
+  }
+}
+
 fn create_tx(output: Output) -> Transaction {
   Transaction {
     ..logic_tx(),
@@ -118,8 +139,10 @@ fn create_tx(output: Output) -> Transaction {
       output,
       queue_output(empty_root(Senior)),
       queue_output(empty_root(Junior)),
+      genesis_output(),
     ],
     mint: assets.from_asset(wiring.state_policy, state_token_name, 1)
+      |> assets.add(wiring.own, genesis_token_name, 1)
       |> assets.add(wiring.own, queue_root_name(Senior), 1)
       |> assets.add(wiring.own, queue_root_name(Junior), 1),
   }
@@ -184,6 +207,7 @@ fn deposit_tx(
   Transaction {
     ..logic_tx(),
     inputs: [state_input(p, old)],
+    reference_inputs: [genesis_ref()],
     outputs: [state_output(p, new)],
     mint: assets.from_asset(wiring.own, name, minted),
   }
@@ -313,44 +337,48 @@ test create_rejects_extra_vault_output() fail {
 
 test create_rejects_root_with_a_link() fail {
   let tx = create_tx(state_output(params(), fresh_state()))
-  expect [state, senior, _] = tx.outputs
+  expect [state, senior, _, genesis] = tx.outputs
   let junior = queue_output(
     relink(empty_root(Junior), QueueLink { at: now, key: #"a1" }),
   )
   create(
     params(),
     wiring,
-    Transaction { ..tx, outputs: [state, senior, junior] },
+    Transaction { ..tx, outputs: [state, senior, junior, genesis] },
   )
 }
 
 /// A root must start at the end marker, never as unlinked.
 test create_rejects_unlinked_root() fail {
   let tx = create_tx(state_output(params(), fresh_state()))
-  expect [state, senior, _] = tx.outputs
+  expect [state, senior, _, genesis] = tx.outputs
   let junior = queue_output(relink(empty_root(Junior), queue_unlinked))
   create(
     params(),
     wiring,
-    Transaction { ..tx, outputs: [state, senior, junior] },
+    Transaction { ..tx, outputs: [state, senior, junior, genesis] },
   )
 }
 
 test create_rejects_swapped_roots() fail {
   let tx = create_tx(state_output(params(), fresh_state()))
-  expect [state, senior, junior] = tx.outputs
+  expect [state, senior, junior, genesis] = tx.outputs
   create(
     params(),
     wiring,
-    Transaction { ..tx, outputs: [state, junior, senior] },
+    Transaction { ..tx, outputs: [state, junior, senior, genesis] },
   )
 }
 
 test create_rejects_missing_root() fail {
   let tx = create_tx(state_output(params(), fresh_state()))
-  expect [state, senior, _] = tx.outputs
+  expect [state, senior, _, genesis] = tx.outputs
   let mint = assets.add(tx.mint, wiring.own, queue_root_name(Junior), -1)
-  create(params(), wiring, Transaction { ..tx, outputs: [state, senior], mint })
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, senior, genesis], mint },
+  )
 }
 
 test create_rejects_starting_wound_down() fail {
@@ -513,6 +541,76 @@ test deposit_rejects_wound_down_vault() fail {
   )
 }
 
+/// F4: without the genesis marker the state may be forged (NFT minted
+/// outside Create, no queue roots), so deposits are refused.
+test deposit_rejects_without_genesis() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  deposit(params(), wiring, Senior, Transaction { ..tx, reference_inputs: [] })
+}
+
+test deposit_rejects_genesis_of_another_policy() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  let fake = Input {
+    ..genesis_ref(),
+    output: Output {
+      ..genesis_output(),
+      value: assets.from_lovelace(1_500_000)
+        |> assets.add(#"0101", genesis_token_name, 1),
+    },
+  }
+  deposit(
+    params(),
+    wiring,
+    Senior,
+    Transaction { ..tx, reference_inputs: [fake] },
+  )
+}
+
+test create_rejects_missing_genesis() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, junior, _] = tx.outputs
+  let mint = assets.add(tx.mint, wiring.own, genesis_token_name, -1)
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, senior, junior], mint },
+  )
+}
+
+test create_rejects_genesis_with_extra_token() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  expect [state, senior, junior, genesis] = tx.outputs
+  let genesis = Output {
+    ..genesis,
+    value: assets.add(genesis.value, #"0101", "x", 1),
+  }
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, senior, junior, genesis] },
+  )
+}
+
+/// The genesis UTxO can never be spent: every transition rejects it as
+/// an input.
+test settle_rejects_spending_genesis() fail {
+  let tx = settle_seniors()
+  validate_settle(
+    Senior,
+    Transaction { ..tx, inputs: [genesis_ref(), ..tx.inputs] },
+  )
+}
+
+test admit_rejects_spending_genesis() fail {
+  let tx = admit_tx(empty_root(Senior), [unlinked_a()])
+  validate_admit(
+    Senior,
+    Transaction { ..tx, inputs: [genesis_ref(), ..tx.inputs] },
+  )
+}
+
 test deposit_rejects_second_vault_input() fail {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
@@ -528,7 +626,10 @@ test deposit_rejects_second_vault_input() fail {
 test deposit_open_with_admin() {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
-  let tx = Transaction { ..tx, reference_inputs: [settings_ref(False, False)] }
+  let tx = Transaction {
+    ..tx,
+    reference_inputs: [genesis_ref(), settings_ref(False, False)],
+  }
   deposit(admin_params(), wiring, Senior, tx)
 }
 
@@ -545,14 +646,20 @@ test deposit_rejects_missing_settings() fail {
 test deposit_rejects_while_paused() fail {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
-  let tx = Transaction { ..tx, reference_inputs: [settings_ref(True, False)] }
+  let tx = Transaction {
+    ..tx,
+    reference_inputs: [genesis_ref(), settings_ref(True, False)],
+  }
   deposit(admin_params(), wiring, Senior, tx)
 }
 
 test deposit_rejects_after_wind_down_signal() fail {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
-  let tx = Transaction { ..tx, reference_inputs: [settings_ref(False, True)] }
+  let tx = Transaction {
+    ..tx,
+    reference_inputs: [genesis_ref(), settings_ref(False, True)],
+  }
   deposit(admin_params(), wiring, Senior, tx)
 }
 

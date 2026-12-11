@@ -161,6 +161,8 @@ export type VaultState = {
 export type Tranche = "senior" | "junior";
 
 export const STATE_TOKEN = stringToHex("state");
+/** Genesis marker: minted once by Create, never spent, read by Deposit (F4). */
+export const GENESIS_TOKEN = stringToHex("genesis");
 export const SHARE_TOKEN: Record<Tranche, string> = {
   senior: stringToHex("senior"),
   junior: stringToHex("junior"),
@@ -444,6 +446,13 @@ export async function createVault(
     );
     return { ...empty, minUtxo: m };
   };
+  const genesis = (lovelace: bigint) =>
+    output({
+      label: "genesis",
+      address: scripts.address,
+      value: { lovelace, [scripts.vaultHash + GENESIS_TOKEN]: 1n },
+    });
+  const genesisLovelace = await fixedPointMinUtxo(input.provider, genesis);
   const parts: PartEntry[] = [
     spend.pubKey({ utxo: toMeshUtxo(seed) }),
     mint.plutus({
@@ -454,13 +463,18 @@ export async function createVault(
     mint.plutus({
       script: scripts.vault,
       redeemer: { data: VOID },
-      assets: { [queueRootName("senior")]: 1n, [queueRootName("junior")]: 1n },
+      assets: {
+        [GENESIS_TOKEN]: 1n,
+        [queueRootName("senior")]: 1n,
+        [queueRootName("junior")]: 1n,
+      },
     }),
     vaultLogic(scripts, createAction()),
-    // Positional: state, senior root, junior root.
+    // Positional: state, senior root, junior root, genesis.
     stateOutput(scripts, config.params, state),
     queueOutput(scripts, await root("senior")),
     queueOutput(scripts, await root("junior")),
+    genesis(genesisLovelace),
   ];
   const builder = new TxBuilder({
     network: input.network,
@@ -528,6 +542,11 @@ export async function depositToVault(
     settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
     if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
   }
+  // Proof that Create ran; without it the vault refuses the deposit.
+  const genesis = (
+    await input.provider.fetchAddressUTxOs(scripts.address, scripts.vaultHash + GENESIS_TOKEN)
+  )[0];
+  if (genesis === undefined) throw new Error("No genesis marker: not a vault created by Create");
   const parts: PartEntry[] = [
     spend.plutus({
       utxo: current.utxo,
@@ -541,6 +560,7 @@ export async function depositToVault(
     }),
     vaultLogic(scripts, depositAction(tranche)),
     stateOutput(scripts, params, next),
+    referenceInput({ utxo: genesis }),
     settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
     validity({ from, until }),
   ];

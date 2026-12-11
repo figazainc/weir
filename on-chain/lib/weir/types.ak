@@ -46,6 +46,12 @@ pub const senior_token_name: AssetName = "senior"
 
 pub const junior_token_name: AssetName = "junior"
 
+/// Genesis marker (policy: `vault`). Minted once by Create into a UTxO
+/// no transition may spend. Deposit reads it, proving Create ran: a
+/// state NFT minted elsewhere and moved to the vault address has no
+/// genesis marker (review finding F4).
+pub const genesis_token_name: AssetName = "genesis"
+
 /// Prefix of queue root token names (policy: `vault`): `root` and a
 /// tranche byte (0 senior, 1 junior). 5 bytes.
 pub const queue_root_prefix: AssetName = "root"
