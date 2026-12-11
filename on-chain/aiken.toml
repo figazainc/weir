@@ -19,6 +19,11 @@ source = "github"
 # Bump together with @contracts-library/meshjs in ../off-chain/package.json:
 # the off-chain package ships the Settings validator this code reads.
 [[dependencies]]
+name = "aiken-lang/fuzz"
+version = "v3.0.0"
+source = "github"
+
+[[dependencies]]
 name = "input-output-hk/contracts-library-aiken"
 version = "v0.1.0"
 source = "github"

@@ -8,3 +8,4 @@
 // they never reach a browser bundle.
 export * from "./blueprint.js";
 export * from "./settings.js";
+export * from "./vault.js";

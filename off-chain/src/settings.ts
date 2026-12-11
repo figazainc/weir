@@ -6,9 +6,11 @@ import {
   type IFetcher,
   type ISubmitter,
   mConStr0,
+  minCoin,
   mConStr1,
   networkConfig,
   type NetworkInput,
+  type PartEntry,
   resolveScriptHash,
   toMeshUtxo,
   TxBuilder,
@@ -326,8 +328,33 @@ export async function launchSettings(
     applyAuth: { kind: "key", hash: authKeyHash },
     networkId: networkConfig(input.network).networkId === 1 ? 1 : 0,
   });
-  const built = await builder.build(parts, { payer: input.wallet });
+  const funded = await fundSettingsOutput(parts, input.provider);
+  const built = await builder.build(funded, { payer: input.wallet });
   return { built, deployment };
+}
+
+/**
+ * Lift the Settings output to the minimum its datum needs. The library
+ * launches it with a fixed 1.5 ADA and copies the input value on propose
+ * and apply, but `VaultSettings` grows with the adapter list, and a
+ * proposal holds two values. The validator allows the lovelace to grow.
+ */
+async function fundSettingsOutput(
+  parts: PartEntry[],
+  fetcher: IFetcher,
+): Promise<PartEntry[]> {
+  const params = await fetcher.fetchProtocolParameters(Number.NaN); // NaN = latest
+  return parts.map((part) => {
+    if (!part || Array.isArray(part)) return part;
+    const p = part as Exclude<PartEntry, readonly PartEntry[] | false | null | undefined>;
+    if (p.kind !== "output" || p.label !== "settings") return p;
+    const required = minCoin(p, params);
+    if (BigInt(p.output.amount.coin ?? "0") >= required) return p;
+    return {
+      ...p,
+      output: { ...p.output, amount: { ...p.output.amount, coin: required.toString() } },
+    };
+  });
 }
 
 /** A launched Settings instance: read it, propose a change, apply it. */
@@ -385,7 +412,8 @@ export class VaultSettingsInstance {
       newValue: storedSettingsData(next),
       proposeAuth: { kind: "key", hash: this.deployment.authKeyHash },
     });
-    const built = await this.builder.build(parts, { payer: this.input.wallet });
+    const funded = await fundSettingsOutput(parts, this.input.provider);
+    const built = await this.builder.build(funded, { payer: this.input.wallet });
     return { built, applyAfter: proposalTiming(timing).nextApply };
   }
 
@@ -404,6 +432,7 @@ export class VaultSettingsInstance {
       validFrom,
       applyAuth: { kind: "key", hash: this.deployment.authKeyHash },
     });
-    return this.builder.build(parts, { payer: this.input.wallet });
+    const funded = await fundSettingsOutput(parts, this.input.provider);
+    return this.builder.build(funded, { payer: this.input.wallet });
   }
 }

@@ -1,14 +1,12 @@
-//// Shared vault types: parameters and the Settings value.
-//// See `spec/vault.md`, sections *Parameters* and *Settings*.
-////
-//// Datums and redeemers are added with the transactions that use them
-//// (plan steps 2 and 3).
+//// Shared vault types: parameters, state, redeemers and the Settings
+//// value. See `spec/vault.md`, *Parameters*, *Settings*, *Vault
+//// state* and *Validators*.
 
 use aiken/cbor
 use aiken/crypto.{ScriptHash}
+use cardano/address.{Address}
 use cardano/assets.{AssetName, PolicyId, ada_asset_name, ada_policy_id}
 use cardano/certificate.{StakePoolId}
-use cardano/transaction.{OutputReference}
 use contracts_library/settings/typed
 
 /// 10,000 basis points = 100%.
@@ -34,7 +32,21 @@ pub type SettingsNft {
   asset_name: AssetName,
 }
 
-/// Fixed at creation. Times are POSIX milliseconds.
+/// Asset name of the vault state NFT (policy: `vault_state`).
+pub const state_token_name: AssetName = "state"
+
+/// Share token asset names (policy: `vault`).
+pub const senior_token_name: AssetName = "senior"
+
+pub const junior_token_name: AssetName = "junior"
+
+/// Prefix of queue node token names (policy: `vault`). Reserved here so
+/// the policy's name scheme is fixed before the queue exists.
+pub const queue_node_prefix: AssetName = "node:"
+
+/// The `vault` script's parameters, fixed at creation. Times are POSIX
+/// milliseconds. The state NFT seed and the initial stake pool are
+/// parameters of `vault_state` and `vault_stake` instead.
 pub type VaultParams {
   asset: VaultAsset,
   /// Junior's minimum share of total tranche value.
@@ -47,8 +59,6 @@ pub type VaultParams {
   yield_script: ScriptHash,
   /// `None`: no admin and no Settings instance.
   settings: Option<SettingsNft>,
-  /// Initial pool for the reserve's stake.
-  stake_pool: StakePoolId,
   /// After this time, anyone may latch wind-down. Mandatory.
   maturity: Int,
   /// Smallest withdrawal request, in `asset` value.
@@ -57,8 +67,6 @@ pub type VaultParams {
   junior_notice: Int,
   /// Widest validity range accepted on a request transaction.
   max_validity_width: Int,
-  /// One-shot seed for the vault state NFT.
-  seed: OutputReference,
 }
 
 /// True when every parameter is in range. Checked by the Create
@@ -77,6 +85,48 @@ pub fn params_are_valid(params: VaultParams) -> Bool {
 
 fn is_bps(value: Int) -> Bool {
   value >= 0 && value <= bps_denominator
+}
+
+pub type Tranche {
+  Senior
+  Junior
+}
+
+/// Share token asset name of `tranche`.
+pub fn share_token_name(tranche: Tranche) -> AssetName {
+  when tranche is {
+    Senior -> senior_token_name
+    Junior -> junior_token_name
+  }
+}
+
+/// Inline datum of the vault state UTxO. Values are in `asset`.
+///
+/// The state UTxO holds exactly: the state NFT, `min_utxo` lovelace,
+/// and the reserve, where
+/// `reserve = senior_value + junior_value - sum(deployed)`.
+/// Checking that value exactly enforces the accounting identity.
+pub type VaultState {
+  senior_shares: Int,
+  /// Includes `sponsor_locked`.
+  junior_shares: Int,
+  senior_value: Int,
+  junior_value: Int,
+  /// Principal at each adapter. Empty until deployments exist.
+  deployed: Pairs<ScriptHash, Int>,
+  /// Receives the sponsor lock and `min_utxo` at the end of wind-down.
+  sponsor: Address,
+  /// Junior shares booked to the sponsor but not minted until release.
+  sponsor_locked: Int,
+  /// Lovelace owned by the sponsor; never part of the reserve.
+  min_utxo: Int,
+  wound_down: Bool,
+}
+
+/// Redeemer of the `vault` withdraw handler (`vault_logic`).
+pub type VaultAction {
+  Create
+  Deposit { tranche: Tranche }
 }
 
 /// One allow-listed lending adapter.
@@ -116,15 +166,10 @@ fn valid_params() -> VaultParams {
     min_reserve_bps: 3_000,
     yield_script: #"00000000000000000000000000000000000000000000000000000000",
     settings: None,
-    stake_pool: #"00000000000000000000000000000000000000000000000000000000",
     maturity: 1_800_000_000_000,
     min_request: 10_000_000,
     junior_notice: 604_800_000,
     max_validity_width: 600_000,
-    seed: OutputReference {
-      transaction_id: #"0000000000000000000000000000000000000000000000000000000000000000",
-      output_index: 0,
-    },
   }
 }
 

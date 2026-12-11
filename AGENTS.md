@@ -71,11 +71,36 @@ A local throwaway chain for development and integration tests. Its `dev` is a **
 
 `spec/` holds the protocol's specification as plain Markdown: actors, assets, validators, transactions and invariants. It is the statement of intent the code is reviewed against. **Read the relevant spec before changing a validator or transaction, and update it in the same change.** If the code and the spec disagree, flag it rather than silently picking one.
 
-## The worked example
+## The protocol
 
-Every generated project ships the **same** worked example — a **gift card**: a one-shot minting policy that mints a unique token gated by a specific UTxO, plus a `redeem` validator that releases a locked gift when the token is burned. On- and off-chain sides share the same parameter ABI through the blueprint, which is why the project builds and its tests pass out of the box. Use it as the template for real logic; replace it, don't accrete around it. Its human-readable specification, when present, is under [`spec/`](spec/).
+weir is a senior/junior tranche vault with a first-loss buffer and a
+deterministic withdrawal queue. Its specification is
+[`spec/vault.md`](spec/vault.md); read it before changing a validator or
+transaction. The generated gift-card example has been removed.
 
-This project was generated with `--contracts-library` (**beta**): the `redeem` validator also reads a Settings UTxO from the [contracts-library](https://github.com/input-output-hk/contracts-library) as a reference input and refuses to release a gift card while its `pause_protocol` flag is `True`. On-chain it uses the `input-output-hk/contracts-library-aiken` package; off-chain it drives Settings through `@contracts-library/meshjs` (`just settings-init`, `just pause`, `just unpause` in `off-chain/`). The Settings validator is **not** in `blueprint/plutus.json`: it ships precompiled in `@contracts-library/meshjs`, so don't look for it in (or add it to) the on-chain component. Another off-chain tool could read this blueprint, but it would have to compile Settings from `contracts-library-aiken` and write the Settings and gift-card transactions itself. The library is pre-release and not audited; keep the Aiken and npm package versions pinned and bump them together, and expect breaking changes between v0.x releases.
+Three scripts, applied in this order (spec *Script wiring*):
+`vault_state(seed)` mints the state NFT; `vault_stake` is the vault
+address's stake credential; `vault` holds the spend address, the
+share policy and the withdraw-0 logic
+(`on-chain/lib/weir/vault_logic.ak`). Off-chain,
+`off-chain/src/vault.ts` derives them from the blueprint and builds
+register, Create and Deposit.
+
+The vault's admin controls (`VaultSettings`) live in a Settings instance
+from the [contracts-library](https://github.com/input-output-hk/contracts-library)
+(**beta**), read as a reference input. On-chain, `on-chain/lib/weir/settings.ak`
+reads it through the `input-output-hk/contracts-library-aiken` package;
+off-chain, `off-chain/src/settings.ts` drives it through
+`@contracts-library/meshjs` (`just settings-init`, `just pause`,
+`just unpause` in `off-chain/`). `VaultSettings` is encoded on both sides;
+a shared CBOR fixture test in each keeps them in step. The Settings
+validator is **not** in `blueprint/plutus.json`: it ships precompiled in
+`@contracts-library/meshjs`, so don't look for it in (or add it to) the
+on-chain component. Prefer contracts-library modules wherever possible,
+and document in the spec why when one is not used. The library is
+pre-release and not audited; keep the Aiken and npm package versions
+pinned and bump them together, and expect breaking changes between v0.x
+releases.
 
 ## Cardano knowledge: use cardano-dev-skills
 

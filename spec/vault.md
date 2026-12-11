@@ -1,8 +1,8 @@
 # Weir vault protocol
 
-> **Status: draft.** No code implements this yet. Items marked
-> **Open** are undecided; items marked **Proposed** are a default
-> pending review.
+> **Status: draft.** Create and Deposit are implemented
+> (`on-chain/validators/`). Items marked **Open** are undecided;
+> items marked **Proposed** are a default pending review.
 
 ## Overview
 
@@ -63,7 +63,12 @@ Settings instance. The admin can never move funds.
 | `min_request`        | Smallest withdrawal request, in `asset` value.      |
 | `junior_notice`      | Time a junior entry waits after insertion before it can be paid. |
 | `max_validity_width` | Widest validity range accepted on a request transaction. |
+| `max_deployed_entries` | Most adapters holding principal at once (bounds the state datum). |
 | `seed`               | One-shot `OutputReference` for the vault state NFT. |
+
+`seed` is a parameter of `vault_state` and `stake_pool` of
+`vault_stake`; the rest are `vault`'s `VaultParams` (see *Script
+wiring*).
 
 Ratios are integers in basis points: 10,000 bps = 100%. Checks
 cross-multiply instead of dividing, so they are exact, e.g.
@@ -87,13 +92,15 @@ registers and approves as `is_authorized` expects.
 
 ## Assets
 
-- **Vault state NFT.** One-shot, minted from `seed`. Authenticates the
-  vault state UTxO. Never leaves the vault address.
-- **Share tokens.** One policy, two asset names: `senior` and `junior`.
-  Fungible. The quantity minted or burned is constrained across the
-  whole policy.
-- **Queue node tokens.** One per queue entry, plus list anchors.
-  Authenticate queue UTxOs.
+- **Vault state NFT.** Policy `vault_state`, asset name `state`.
+  One-shot, minted from `seed`. Authenticates the vault state UTxO.
+  Never leaves the vault address.
+- **Share tokens.** Policy `vault`, asset names `senior` and `junior`.
+  Fungible. Every mint or burn under the `vault` policy is checked as
+  a whole: the exact set of names and quantities.
+- **Queue node tokens.** Policy `vault`, asset names starting with
+  `node:`. One per queue entry, plus list anchors. Authenticate queue
+  UTxOs.
 - **Settings NFT.** From contracts-library. Authenticates the Settings
   UTxO. Read as a reference input.
 - **Adapter positions.** Protocol-specific UTxOs or tokens. They are
@@ -154,16 +161,25 @@ When `settings` is `None` there is no admin and no Settings instance:
 
 ## Vault state
 
-The state UTxO sits at the `vault` address with the state NFT and an
-inline datum. Proposed fields:
+The state UTxO sits at the exact vault address (payment `vault`,
+stake `vault_stake`) with the state NFT and an inline `VaultState`
+datum (`on-chain/lib/weir/types.ak`):
 
-- `senior_shares`, `junior_shares`: share supply per tranche.
+- `senior_shares`, `junior_shares`: shares per tranche.
+  `junior_shares` includes `sponsor_locked`.
 - `senior_value`, `junior_value`: book value per tranche, in `asset`.
-- `deployed: Pairs<AdapterHash, Int>`: principal at each adapter.
-- `queue`: head and tail references and a sequence counter, per
-  tranche list.
-- `sponsor_locked: Int`: junior shares held in the sponsor lock.
+- `deployed: Pairs<ScriptHash, Int>`: principal at each adapter.
+- `sponsor: Address`: receives the sponsor lock and `min_utxo` at the
+  end of wind-down.
+- `sponsor_locked: Int`: junior shares booked to the sponsor. They
+  are not minted until release, so no token can leave early.
+- `min_utxo: Int`: the sponsor's lovelace in the state UTxO.
 - `wound_down: Bool`.
+- Queue fields: added with the queue (plan step 3).
+
+The reserve is held in the state UTxO only. Every deposit, payout,
+deploy and recall therefore touches that one UTxO, so they run one
+at a time. That is accepted for v1.
 
 **Accounting identity**, kept by every transaction:
 
@@ -171,8 +187,12 @@ inline datum. Proposed fields:
 senior_value + junior_value == reserve + sum(deployed)
 ```
 
-`reserve` is the vault asset held in vault-address UTxOs, excluding
-the min-UTxO lovelace.
+`reserve` is the vault asset in the state UTxO, excluding
+`min_utxo`. The state UTxO's value must be **exactly** the state
+NFT, `min_utxo` lovelace and
+`reserve = senior_value + junior_value - sum(deployed)` of `asset`.
+Checking that value enforces the identity and rejects stray tokens
+or dust.
 
 **Min-UTxO lovelace** belongs to whoever created the UTxO, and goes
 back to them when it is consumed. It is never counted in `reserve`
@@ -182,11 +202,23 @@ or in tranche values:
 |------------------|---------------------------|------------------------------|
 | Vault state      | Sponsor, at creation      | When wind-down completes     |
 | Queue entry      | Requester                 | Added to the payout          |
-| Sponsor lock     | Sponsor                   | When the lock is released    |
 | Adapter position | Deployed amount           | On recall (counts as principal) |
 
 Each UTxO records its min-UTxO amount in its datum, because the
 required minimum follows a protocol parameter that can change.
+
+**State UTxO headroom.** `min_utxo` is fixed at Create, and nothing can
+top it up later. If the state datum grew past what it covers, the
+state output could fall below the ledger minimum as the reserve
+drains, and every transition, exits included, would fail. So:
+- the datum is **bounded**: `deployed` holds at most
+  `max_deployed_entries` entries (enforced by Deploy), and every
+  other field has a fixed shape;
+- Create funds `min_utxo` for the **largest** datum, plus a margin,
+  computed off-chain. A script cannot read protocol parameters, so
+  this is checked when the vault is verified, not on-chain.
+
+Residual risk: a rise in `coinsPerUTxOByte` larger than the margin.
 Requests below `min_request` are rejected, so dust entries cannot
 fill settlement batches.
 
@@ -195,31 +227,63 @@ the vault.
 
 ## Validators
 
-All transaction rules live in one withdraw-0 script, `vault_logic`.
-The other scripts only require that it ran (contracts-library
-`withdraw_zero`, aiken-design-patterns *Stake Validator*).
+All transaction rules live in one withdraw-0 handler, `vault_logic`.
+It is the withdraw handler of the `vault` script, which also holds
+the spend address and the share/queue-node policy, so all four share
+one hash. The spend and mint handlers only require that the withdraw
+handler runs (contracts-library `withdraw_zero`, aiken-design-patterns
+*Stake Validator*).
 
-| Script        | Kind        | Rule                                         |
-|---------------|-------------|----------------------------------------------|
-| `vault`       | spend       | `vault_logic` withdrawal present.            |
-| `shares`      | mint        | `vault_logic` withdrawal present.            |
-| `queue_nodes` | mint        | `vault_logic` withdrawal present.            |
-| `vault_logic` | withdraw-0  | All transitions below.                       |
-| `vault_stake` | stake       | Vault address stake credential. See *Staking*. |
-| `yield`       | withdraw-0  | Splits realised yield (parameter).           |
-| adapters      | withdraw-0  | Read state, value positions in `asset`.      |
-| Settings      | library     | Precompiled in `@contracts-library/meshjs`.  |
+| Script / handler     | Kind       | Rule                                     |
+|----------------------|------------|------------------------------------------|
+| `vault` spend        | spend      | Own withdraw handler runs.               |
+| `vault` mint         | mint       | Own withdraw handler runs.               |
+| `vault` withdraw     | withdraw-0 | `vault_logic`: all transitions below.    |
+| `vault` publish      | publish    | `withdraw_zero.accept_registration`.     |
+| `vault_state`        | mint       | One-shot state NFT. See below.           |
+| `vault_stake`        | stake      | Vault address stake credential. See *Staking*. |
+| `yield`              | withdraw-0 | Splits realised yield (parameter).       |
+| adapters             | withdraw-0 | Read state, value positions in `asset`.  |
+| Settings             | library    | Precompiled in `@contracts-library/meshjs`. |
+
+`vault_logic` requires an exact set of `vault` inputs, `vault`
+outputs and `vault`-policy mints for each transition, so nothing
+rides along unchecked.
 
 Each withdraw-0 script's `publish` handler is
 `withdraw_zero.accept_registration`, except `vault_stake` (see
-*Staking*). Deregistration is refused, so
-each script's registration deposit is never refunded.
+*Staking*). Deregistration is refused, so each script's registration
+deposit is never refunded.
 
 Script hashes are fixed parameters, never taken from a datum or
 redeemer.
 
-**Open:** the order in which parameters are applied, to break the
-circular dependency between `vault`, `vault_logic` and `shares`.
+### Script wiring
+
+Parameters are applied in this order, so no script needs a hash that
+depends on its own:
+
+1. `vault_state(seed)`. Mints the state NFT once, by spending `seed`.
+   The output holding it must have a script payment credential, and
+   that script's withdraw handler must run in the same transaction.
+   Minted into a `vault` UTxO, this forces `vault`'s Create checks;
+   sent anywhere else, no vault ever accepts it. Burning comes with
+   wind-down.
+2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
+   through the state NFT (see *Staking*).
+3. `vault(params, state_policy, stake_script)`. Create checks that
+   the state output is at exactly (`vault`, `vault_stake`).
+
+The `vault` script cannot be the vault address's reward account: a
+non-empty reward account must be withdrawn in full
+(aiken-design-patterns README, *Governance validation*), so a
+withdraw-0 would fail once rewards accrue. Hence the separate
+`vault_stake`.
+
+Scripts `vault` names by hash (e.g. `yield`) are applied before it
+and find the vault through the state NFT. Adapters are allow-list
+data, not parameters of `vault`, so they may take `vault`'s hash as a
+parameter.
 
 ### Staking
 
@@ -300,16 +364,28 @@ UTxO to the exact `vault` address with the state NFT.
 
 ### Create
 
-- Spend `seed`. Mint the state NFT and the queue anchors.
-- If there is a sponsor commitment: mint junior shares into the
-  sponsor lock UTxO.
-- `deployed` starts empty.
+- Spend `seed`. Mint the state NFT. Queue anchors: plan step 3.
+- `VaultParams` must pass `params_are_valid`.
+- No `vault` input is spent and no `vault`-policy token is minted.
+- Exactly one `vault` output: the state UTxO, at the exact vault
+  address, with no reference script.
+- A sponsor commitment `c >= 0` is booked, not minted:
+  `junior_shares = junior_value = sponsor_locked = c`. The state
+  UTxO holds `c` of `asset` plus `min_utxo` lovelace.
+- Senior starts empty, `deployed` empty, `wound_down` false.
 
 ### Deposit (tranche T)
 
-- Blocked if `deposits_paused` or `wound_down`.
-- Mint `floor(amount * shares_T / value_T)` T shares. The first
-  deposit into an empty tranche mints 1:1.
+- Blocked if `deposits_paused` or `wind_down` is set in Settings, if
+  `wound_down`, or unless the validity range ends before `maturity`.
+- Spends the state UTxO and recreates it; no other `vault` input or
+  output.
+- Only `value_T` and `shares_T` change: `value_T` grows by the
+  deposited `amount > 0`.
+- Mint exactly `floor(amount * shares_T / value_T)` T shares, which
+  must be positive. A tranche with both shares and value at zero is
+  empty and mints 1:1. A tranche with exactly one of them at zero
+  has no price, and deposits into it are rejected.
 - **Senior:** after the deposit,
   `junior_value * 10_000 >= min_junior_bps * total`.
 
@@ -360,6 +436,7 @@ UTxO to the exact `vault` address with the state NFT.
 - Blocked if `deposits_paused` or `wound_down`.
 - Moves reserve to an allow-listed adapter's position, up to the
   adapter's `cap`.
+- `deployed` may not exceed `max_deployed_entries` entries.
 - Afterwards `reserve * 10_000 >= min_reserve_bps * total`.
 
 ### Recall (permissionless)
@@ -455,6 +532,7 @@ running notice period as a free option.
 | `contracts_library/authorization`       | yes  |                        |
 | `contracts_library/withdraw_zero`       | yes  | Not for `vault_stake`: must accept delegation. |
 | `contracts_library/upgradeability`      | no   | Variants are new instances by design. |
+| one-shot mint (`vault_state`)           | ours | The library has no one-shot policy helper. |
 | `contracts_library/dao`                 | no   | No governance token or DAO. |
 
 contracts-library is pre-release and not audited (v0.1.0). It is in
@@ -498,9 +576,9 @@ entry says why it matters and which options are on the table.
    so a depositor who joins just before a harvest shares in rewards
    earned before they joined. Frequent harvests keep that small.
 
-5. **`VaultSettings` fields** (*Settings*) and **vault state fields**
-   (*Vault state*) are sketches. Final layouts come with the
-   validators.
+5. **`VaultSettings` fields.** (*Settings*) A sketch; the final
+   layout comes with deployments and wind-down. `VaultState` is final
+   for Create and Deposit; queue fields come with the queue.
 
 ### To verify or work out
 
@@ -514,51 +592,45 @@ entry says why it matters and which options are on the table.
    DRep (`cips/CIP-0181`). Check that `vault_stake`, delegated to
    *Always Abstain*, can withdraw rewards.
 
-8. **Parameter application order.** (*Validators*) `vault`,
-    `vault_logic` and `shares` refer to each other's hashes. Pick an
-    order of applying parameters that breaks the cycle, e.g. one
-    script finds another through the state NFT instead of a hash
-    parameter.
-
-9. **Maximum batch size.** (*Settle*) Set from execution budget
-    benchmarks.
+8. **Maximum batch size.** (*Settle*) Set from execution budget
+   benchmarks.
 
 ### Future work (decided against for v1)
 
-10. **Asymmetric Settings timing.** (*Settings*) Risk-reducing changes
-    (pause, remove an adapter) would take effect at once, risk-adding
-    ones after `apply_delay`. contracts-library Settings applies one
-    delay to every change, so this needs a library feature or our own
-    logic.
+9. **Asymmetric Settings timing.** (*Settings*) Risk-reducing changes
+   (pause, remove an adapter) would take effect at once, risk-adding
+   ones after `apply_delay`. contracts-library Settings applies one
+   delay to every change, so this needs a library feature or our own
+   logic.
 
-11. **Admin rotation.** (*Settings*) Unsupported: the admin
+10. **Admin rotation.** (*Settings*) Unsupported: the admin
     credentials are fixed parameters of the Settings instance the
     vault pins. Rotating means a new vault, or an M-of-N script that
     manages its own signer set.
 
-12. **`max_request` cap.** (*Settle*) Cap the size of one queue entry,
+11. **`max_request` cap.** (*Settle*) Cap the size of one queue entry,
     so a large holder splits a withdrawal across several entries and
     one entry cannot hold up the queue for long. Splitting does not
     change the holder's place in line.
 
-13. **Partial fills.** (*Settle*) Left out to keep the contract
+12. **Partial fills.** (*Settle*) Left out to keep the contract
     simple. Revisit if testnet shows real stalls.
 
-14. **Order/batcher-based lending protocols.** (*Adapters*) Excluded.
+13. **Order/batcher-based lending protocols.** (*Adapters*) Excluded.
     Supporting them needs a "funds in flight" state and a new stall
     mode.
 
-15. **Open-ended vaults.** (*Settings*) `maturity` is mandatory in v1,
+14. **Open-ended vaults.** (*Settings*) `maturity` is mandatory in v1,
     so that Settings `Close` cannot strand the sponsor lock. An
     open-ended vault would need another answer, e.g. a guard script
     in Settings' `apply_auth` slot that refuses `Close` until the
     vault has wound down.
 
-16. **Junior exit windows.** (*Junior exits*) Junior entries settle
+15. **Junior exit windows.** (*Junior exits*) Junior entries settle
     only during fixed windows (e.g. the last week of each quarter).
     Possible as a per-vault option alongside the notice period.
 
-17. **Juniors locked until maturity.** (*Junior exits*) The strongest
+16. **Juniors locked until maturity.** (*Junior exits*) The strongest
     buffer, with liquidity only by selling shares. Not viable as the
     only rule, because vaults may be very long-lived; possible as a
     per-vault option.

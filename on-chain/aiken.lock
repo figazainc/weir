@@ -7,6 +7,11 @@ version = "v4.0.0"
 source = "github"
 
 [[requirements]]
+name = "aiken-lang/fuzz"
+version = "v3.0.0"
+source = "github"
+
+[[requirements]]
 name = "input-output-hk/contracts-library-aiken"
 version = "v0.1.0"
 source = "github"
@@ -14,6 +19,12 @@ source = "github"
 [[packages]]
 name = "aiken-lang/stdlib"
 version = "v4.0.0"
+requirements = []
+source = "github"
+
+[[packages]]
+name = "aiken-lang/fuzz"
+version = "v3.0.0"
 requirements = []
 source = "github"
 
