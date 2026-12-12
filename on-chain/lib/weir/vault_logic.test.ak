@@ -11,17 +11,19 @@ use cardano/certificate.{
   DelegateCredential, RegisterAndDelegateCredential, UnregisterCredential,
 }
 use cardano/transaction.{
-  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
+  InlineDatum, Input, NoDatum, Output, OutputReference, ScriptPurpose,
+  Transaction, Withdraw, placeholder,
 }
 use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
-  Admit, Cancel, Close, DepositOrder, Fill, Harvest, Junior, PlaceOrder,
-  QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release, Request,
-  Senior, SettingsNft, Settle, StoredSettings, Tranche, VaultParams,
-  VaultSettings, VaultState, WindDown, genesis_token_name, junior_token_name,
-  lovelace, order_token_name, position, queue_end, queue_node_key,
-  queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
-  share_token_name, state_token_name,
+  AdapterAction, AdapterCall, AdapterEntry, Admit, Cancel, Close, Deploy,
+  DepositOrder, Fill, Harvest, Junior, PlaceOrder, Position, QueueElement,
+  QueueEntry, QueueLink, QueueNode, QueueRoot, Recall, Redeem, Release, Request,
+  Senior, SettingsNft, Settle, StoredSettings, Supply, Tranche, VaultAsset,
+  VaultParams, VaultSettings, VaultState, WindDown, YieldSplit,
+  genesis_token_name, junior_token_name, lovelace, order_token_name, position,
+  queue_end, queue_node_key, queue_node_name, queue_root_name, queue_unlinked,
+  senior_token_name, share_token_name, state_token_name,
 }
 use weir/vault_logic.{
   Wiring, create, fill, junior_floor_holds, payout_for, shares_for_deposit,
@@ -69,6 +71,7 @@ fn params() -> VaultParams {
     admit_delay: 300_000,
     operator: VerificationKey(operator_key),
     fill_batch: 3,
+    max_deployed_entries: 2,
   }
 }
 
@@ -1984,7 +1987,9 @@ test release_rejects_before_wind_down() fail {
 test release_rejects_while_deployed() fail {
   let old = VaultState {
     ..wound_down(),
-    deployed: [Pair(#"0a0a", 100_000_000)],
+    deployed: [
+      Pair(#"0a0a", Position { principal: 100_000_000, receipts: 100_000_000 }),
+    ],
   }
   validate(params(), wiring, Release, release_tx(old))
 }
@@ -2389,7 +2394,24 @@ fn harvest_tx(
       Pair(Script(wiring.stake_script), rewards),
       Pair(Script(yield_script), 0),
     ],
+    redeemers: [
+      Pair(Withdraw(Script(yield_script)), split_of(old, rewards, senior_gain)),
+    ],
   }
+}
+
+/// The yield script's redeemer booking `amount`, `senior` of it to
+/// senior.
+fn split_of(old: VaultState, amount: Int, senior: Int) -> Data {
+  let split: Data = YieldSplit {
+    senior_shares: old.senior_shares,
+    senior_value: old.senior_value,
+    junior_shares: old.junior_shares,
+    junior_value: old.junior_value,
+    amount,
+    senior_part: senior,
+  }
+  split
 }
 
 fn validate_harvest(tx: Transaction) -> Bool {
@@ -2421,6 +2443,7 @@ test harvest_rejects_without_yield_script() fail {
         Pair(Script(wiring.own), 0),
         Pair(Script(wiring.stake_script), 10_000_000),
       ],
+      redeemers: [],
     },
   )
 }
@@ -2956,4 +2979,516 @@ test harvest_rejects_spending_order() fail {
 
 test request_rejects_spending_order() fail {
   validate_request(Senior, with_order(senior_request()))
+}
+
+// ## Deploy and Recall
+//
+// Run alone with `aiken check -m 'vault_logic.test.{deploy}'` or
+// `{recall}`.
+
+const adapter_a = #"adadadadadadadadadadadadadadadadadadadadadadadadadadadad"
+
+const receipt_policy =
+  #"7272727272727272727272727272727272727272727272727272727272"
+
+fn capital_params() -> VaultParams {
+  VaultParams {
+    ..params(),
+    yield_script,
+    adapters: [
+      AdapterEntry {
+        adapter_hash: adapter_a,
+        receipt: VaultAsset(receipt_policy, "receipt"),
+        cap: 600_000_000,
+      },
+    ],
+  }
+}
+
+fn with_position(state: VaultState, principal: Int, receipts: Int) -> VaultState {
+  if receipts == 0 {
+    VaultState { ..state, deployed: [] }
+  } else {
+    VaultState {
+      ..state,
+      deployed: [Pair(adapter_a, Position { principal, receipts })],
+    }
+  }
+}
+
+fn adapter_call(action: AdapterAction) -> Pair<ScriptPurpose, Data> {
+  let call: Data = AdapterCall { vault: wiring.own, action }
+  Pair(Withdraw(Script(adapter_a)), call)
+}
+
+/// Deploy `amount` for `receipts` from `old`, nothing queued.
+fn deploy_tx(old: VaultState, amount: Int, receipts: Int) -> Transaction {
+  let held = when old.deployed is {
+    [Pair(_, p)] -> p
+    _ -> Position { principal: 0, receipts: 0 }
+  }
+  let new = with_position(
+    old,
+    held.principal + amount,
+    held.receipts + receipts,
+  )
+  Transaction {
+    ..logic_tx(),
+    inputs: [state_input(capital_params(), old)],
+    reference_inputs: empty_queue_refs(),
+    outputs: [state_output(capital_params(), new)],
+    redeemers: [adapter_call(Supply { amount, receipts })],
+    extra_signatories: [operator_key],
+  }
+}
+
+fn validate_deploy(p: VaultParams, tx: Transaction) -> Bool {
+  validate(p, wiring, Deploy { adapter: adapter_a }, tx)
+}
+
+test deploy_moves_reserve() {
+  validate_deploy(
+    capital_params(),
+    deploy_tx(funded_state(), 500_000_000, 500_000_000),
+  )
+}
+
+test deploy_adds_to_a_position() {
+  let old = with_position(funded_state(), 300_000_000, 250_000_000)
+  validate_deploy(capital_params(), deploy_tx(old, 200_000_000, 150_000_000))
+}
+
+test deploy_rejects_without_operator() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(capital_params(), Transaction { ..tx, extra_signatories: [] })
+}
+
+test deploy_rejects_over_cap() fail {
+  validate_deploy(
+    capital_params(),
+    deploy_tx(funded_state(), 700_000_000, 700_000_000),
+  )
+}
+
+/// 1,400 total, 30% floor: the reserve must stay at 420 or more.
+test deploy_rejects_breaking_the_reserve_floor() fail {
+  expect [entry] = capital_params().adapters
+  let p = VaultParams {
+    ..capital_params(),
+    adapters: [AdapterEntry { ..entry, cap: 2_000_000_000 }],
+  }
+  validate_deploy(p, deploy_tx(funded_state(), 1_000_000_000, 1_000_000_000))
+}
+
+test deploy_rejects_an_unknown_adapter() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(VaultParams { ..capital_params(), adapters: [] }, tx)
+}
+
+test deploy_rejects_too_many_positions() fail {
+  validate_deploy(
+    VaultParams { ..capital_params(), max_deployed_entries: 0 },
+    deploy_tx(funded_state(), 500_000_000, 500_000_000),
+  )
+}
+
+test deploy_rejects_a_call_for_another_vault() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  let call: Data = AdapterCall {
+    vault: #"0000000000000000000000000000000000000000000000000000000000",
+    action: Supply { amount: 500_000_000, receipts: 500_000_000 },
+  }
+  validate_deploy(
+    capital_params(),
+    Transaction { ..tx, redeemers: [Pair(Withdraw(Script(adapter_a)), call)] },
+  )
+}
+
+/// The adapter vouched for 500 receipts; the state shows 400.
+test deploy_rejects_receipts_the_adapter_did_not_check() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(
+    capital_params(),
+    Transaction {
+      ..tx,
+      outputs: [
+        state_output(
+          capital_params(),
+          with_position(funded_state(), 500_000_000, 400_000_000),
+        ),
+      ],
+    },
+  )
+}
+
+test deploy_rejects_after_maturity() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(
+    capital_params(),
+    Transaction {
+      ..tx,
+      validity_range: interval.between(maturity, maturity + 60_000),
+    },
+  )
+}
+
+test deploy_rejects_an_adapter_settings_did_not_enable() fail {
+  let p = VaultParams { ..capital_params(), settings: Some(settings_nft) }
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(
+    p,
+    Transaction {
+      ..tx,
+      reference_inputs: [settings_ref(False, False), ..empty_queue_refs()],
+    },
+  )
+}
+
+/// Refs showing senior node `a` (200 shares, requested at `t_a`) at the
+/// head of the senior queue.
+fn senior_head_refs(shares: Int) -> List<Input> {
+  let a = node(key_a, entry_at(Senior, shares, t_a), queue_end)
+  [
+    genesis_ref(),
+    queue_input(relink(empty_root(Senior), link_to(a)), 7),
+    queue_input(empty_root(Junior), 8),
+    queue_input(a, 9),
+  ]
+}
+
+/// Deploying would keep a payable exit waiting.
+test deploy_rejects_while_an_exit_is_payable() fail {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(
+    capital_params(),
+    Transaction {
+      ..tx,
+      reference_inputs: senior_head_refs(200_000_000),
+      validity_range: interval.between(settle_from, settle_from + 60_000),
+    },
+  )
+}
+
+test deploy_allowed_while_the_head_is_too_young() {
+  let tx = deploy_tx(funded_state(), 500_000_000, 500_000_000)
+  validate_deploy(
+    capital_params(),
+    Transaction { ..tx, reference_inputs: senior_head_refs(200_000_000) },
+  )
+}
+
+// ### Recall
+
+/// 500 deployed for 500 receipts; reserve 900 of 1,400.
+fn deployed_state() -> VaultState {
+  with_position(funded_state(), 500_000_000, 500_000_000)
+}
+
+fn deployed_wound_down() -> VaultState {
+  VaultState { ..deployed_state(), wound_down: True }
+}
+
+/// Recall `receipts` for `amount` from `old` into `new`, paying nothing.
+fn recall_tx(
+  old: VaultState,
+  new: VaultState,
+  receipts: Int,
+  amount: Int,
+) -> Transaction {
+  Transaction {
+    ..logic_tx(),
+    inputs: [state_input(capital_params(), old)],
+    reference_inputs: empty_queue_refs(),
+    outputs: [state_output(capital_params(), new)],
+    redeemers: [adapter_call(Redeem { receipts, amount })],
+  }
+}
+
+fn validate_recall(tx: Transaction) -> Bool {
+  validate(capital_params(), wiring, Recall { adapter: adapter_a }, tx)
+}
+
+test recall_returns_principal() {
+  let old = deployed_wound_down()
+  validate_recall(
+    recall_tx(old, with_position(old, 0, 0), 500_000_000, 500_000_000),
+  )
+}
+
+/// A partial Recall that closes nothing, pays nothing and restores no
+/// floor makes no progress.
+test recall_rejects_a_partial_recall_that_cures_nothing() fail {
+  let old = deployed_wound_down()
+  validate_recall(
+    recall_tx(
+      old,
+      with_position(old, 300_000_000, 300_000_000),
+      200_000_000,
+      200_000_000,
+    ),
+  )
+}
+
+/// Rounding: 1 of 3 receipts on 100 principal retires 33. A 9,300 bps
+/// floor (1,302 of 1,400) is broken at reserve 1,300 and restored at
+/// 1,333.
+test recall_retires_principal_rounded_down() {
+  let old = with_position(funded_state(), 100_000_000, 3)
+  let p = VaultParams { ..capital_params(), min_reserve_bps: 9_300 }
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    recall_tx(old, with_position(old, 66_666_667, 2), 1, 33_333_333),
+  )
+}
+
+/// Below the floor before and after: no progress.
+test recall_rejects_leaving_the_floor_broken() fail {
+  let old = with_position(funded_state(), 100_000_000, 3)
+  let p = VaultParams { ..capital_params(), min_reserve_bps: 9_900 }
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    recall_tx(old, with_position(old, 66_666_667, 2), 1, 33_333_333),
+  )
+}
+
+test recall_books_a_loss_to_junior_first() {
+  let old = deployed_wound_down()
+  let new = VaultState {
+    ..with_position(old, 0, 0),
+    junior_value: old.junior_value - 120_000_000,
+  }
+  validate_recall(recall_tx(old, new, 500_000_000, 380_000_000))
+}
+
+test recall_books_a_loss_past_junior_to_senior() {
+  let old = deployed_wound_down()
+  let new = VaultState {
+    ..with_position(old, 0, 0),
+    junior_value: 0,
+    senior_value: old.senior_value - 50_000_000,
+  }
+  validate_recall(recall_tx(old, new, 500_000_000, 50_000_000))
+}
+
+test recall_rejects_a_loss_to_senior_first() fail {
+  let old = deployed_wound_down()
+  let new = VaultState {
+    ..with_position(old, 0, 0),
+    senior_value: old.senior_value - 120_000_000,
+  }
+  validate_recall(recall_tx(old, new, 500_000_000, 380_000_000))
+}
+
+fn gain_tx(senior: Int) -> Transaction {
+  let old = deployed_wound_down()
+  let new = VaultState {
+    ..with_position(old, 0, 0),
+    senior_value: old.senior_value + senior,
+    junior_value: old.junior_value + 100_000_000 - senior,
+  }
+  let tx = recall_tx(old, new, 500_000_000, 600_000_000)
+  Transaction {
+    ..tx,
+    redeemers: [
+      Pair(
+        Withdraw(Script(yield_script)),
+        split_of(with_position(old, 0, 0), 100_000_000, senior),
+      ),
+      ..tx.redeemers
+    ],
+  }
+}
+
+test recall_books_a_gain_through_the_yield_script() {
+  validate_recall(gain_tx(70_000_000))
+}
+
+test recall_rejects_a_gain_without_the_yield_script() fail {
+  validate_recall(Transaction { ..gain_tx(70_000_000), redeemers: [] })
+}
+
+test recall_rejects_when_not_needed() fail {
+  let old = deployed_state()
+  validate_recall(
+    recall_tx(old, with_position(old, 0, 0), 500_000_000, 500_000_000),
+  )
+}
+
+/// 1,000 deployed: reserve 400 is below the 420 floor.
+test recall_allowed_below_the_reserve_floor() {
+  let old = with_position(funded_state(), 1_000_000_000, 1_000_000_000)
+  validate(
+    VaultParams {
+      ..capital_params(),
+      adapters: [
+        AdapterEntry {
+          adapter_hash: adapter_a,
+          receipt: VaultAsset(receipt_policy, "receipt"),
+          cap: 2_000_000_000,
+        },
+      ],
+    },
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      inputs: [state_input(capital_params(), old)],
+      reference_inputs: empty_queue_refs(),
+      outputs: [
+        state_output(
+          capital_params(),
+          with_position(old, 900_000_000, 900_000_000),
+        ),
+      ],
+      redeemers: [
+        adapter_call(Redeem { receipts: 100_000_000, amount: 100_000_000 }),
+      ],
+    },
+  )
+}
+
+test recall_rejects_more_receipts_than_held() fail {
+  let old = deployed_wound_down()
+  validate_recall(
+    recall_tx(old, with_position(old, 0, 0), 600_000_000, 500_000_000),
+  )
+}
+
+test recall_rejects_a_call_for_another_vault() fail {
+  let old = deployed_wound_down()
+  let tx = recall_tx(old, with_position(old, 0, 0), 500_000_000, 500_000_000)
+  let call: Data = AdapterCall {
+    vault: #"0000000000000000000000000000000000000000000000000000000000",
+    action: Redeem { receipts: 500_000_000, amount: 500_000_000 },
+  }
+  validate_recall(
+    Transaction { ..tx, redeemers: [Pair(Withdraw(Script(adapter_a)), call)] },
+  )
+}
+
+/// The adapter vouched for 500 returned; the state holds 499 more.
+test recall_rejects_keeping_part_of_the_return() fail {
+  let old = deployed_wound_down()
+  let new = with_position(old, 0, 0)
+  let tx = recall_tx(old, new, 500_000_000, 500_000_000)
+  let short = Output {
+    ..state_output(capital_params(), new),
+    value: assets.add(
+      state_value(capital_params(), wiring, new),
+      "",
+      "",
+      -1_000_000,
+    ),
+  }
+  validate_recall(Transaction { ..tx, outputs: [short] })
+}
+
+/// A payable head must be paid in the same Recall.
+test recall_rejects_leaving_a_payable_exit() fail {
+  let old = deployed_wound_down()
+  let tx = recall_tx(old, with_position(old, 0, 0), 500_000_000, 500_000_000)
+  validate_recall(
+    Transaction {
+      ..tx,
+      reference_inputs: senior_head_refs(200_000_000),
+      validity_range: interval.between(settle_from, settle_from + 60_000),
+    },
+  )
+}
+
+test recall_pays_the_queue() {
+  let old = deployed_wound_down()
+  let moved = with_position(old, 0, 0)
+  let new = VaultState {
+    ..moved,
+    senior_shares: old.senior_shares - 300_000_000,
+    senior_value: old.senior_value - 300_000_000,
+  }
+  // Only its queue inputs and outputs are used.
+  let settled = settle_tx(
+    funded_state(),
+    seniors_paid(),
+    senior_root(),
+    two_seniors(),
+    [200_000_000, 100_000_000],
+  )
+  expect [_, ..queue_inputs] = settled.inputs
+  expect [_, ..queue_outputs] = settled.outputs
+  validate_recall(
+    Transaction {
+      ..settled,
+      inputs: [state_input(capital_params(), old), ..queue_inputs],
+      outputs: [state_output(capital_params(), new), ..queue_outputs],
+      reference_inputs: [genesis_ref(), queue_input(empty_root(Junior), 8)],
+      redeemers: [
+        adapter_call(Redeem { receipts: 500_000_000, amount: 500_000_000 }),
+      ],
+    },
+  )
+}
+
+/// Reserve 500; the head needs 600. Returning only 50 leaves the head
+/// unpayable: such a Recall makes no progress and is refused.
+test recall_rejects_a_stalled_recall_that_cures_nothing() fail {
+  let old = with_position(funded_state(), 900_000_000, 900_000_000)
+  let p = VaultParams {
+    ..capital_params(),
+    adapters: [
+      AdapterEntry {
+        adapter_hash: adapter_a,
+        receipt: VaultAsset(receipt_policy, "receipt"),
+        cap: 2_000_000_000,
+      },
+    ],
+    min_reserve_bps: 0,
+  }
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      validity_range: interval.between(settle_from, settle_from + 60_000),
+      inputs: [state_input(p, old)],
+      reference_inputs: senior_head_refs(600_000_000),
+      outputs: [state_output(p, with_position(old, 850_000_000, 850_000_000))],
+      redeemers: [
+        adapter_call(Redeem { receipts: 50_000_000, amount: 50_000_000 }),
+      ],
+    },
+  )
+}
+
+/// With the head short, Fill is refused so a Recall can land.
+test fill_rejects_while_the_head_waits_on_a_recall() fail {
+  let old = with_position(funded_state(), 900_000_000, 900_000_000)
+  let p = VaultParams {
+    ..capital_params(),
+    adapters: [
+      AdapterEntry {
+        adapter_hash: adapter_a,
+        receipt: VaultAsset(receipt_policy, "receipt"),
+        cap: 2_000_000_000,
+      },
+    ],
+  }
+  let new = VaultState {
+    ..old,
+    junior_shares: old.junior_shares + 1_000_000,
+    junior_value: old.junior_value + 1_000_000,
+  }
+  let tx = deposit_tx(p, old, new, Junior, 1_000_000)
+  fill(
+    p,
+    wiring,
+    Transaction {
+      ..tx,
+      reference_inputs: senior_head_refs(600_000_000),
+      validity_range: interval.between(settle_from, settle_from + 60_000),
+    },
+  )
 }

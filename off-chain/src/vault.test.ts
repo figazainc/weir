@@ -17,6 +17,8 @@ import {
   yieldScriptHash,
   yieldSeniorShare,
   cancelAction,
+  deployAction,
+  recallAction,
   fillAction,
   placeOrderAction,
   releaseAction,
@@ -59,6 +61,7 @@ const PARAMS: VaultParams = {
   admitDelay: 300_000n,
   operator: { kind: "key", hash: "44".repeat(28) },
   fillBatch: 3n,
+  maxDeployedEntries: 2n,
 };
 
 const SPONSOR = new MeshWallet({
@@ -97,7 +100,7 @@ describe("vault off-chain", () => {
       juniorShares: 2n,
       seniorValue: 3n,
       juniorValue: 4n,
-      deployed: [["aa".repeat(28), 5n]],
+      deployed: [["aa".repeat(28), { principal: 5n, receipts: 8n }]],
       sponsor: await SPONSOR,
       sponsorLocked: 2n,
       minUtxo: 6n,
@@ -178,6 +181,8 @@ describe("vault off-chain", () => {
       enc(harvestAction()),
       enc(placeOrderAction()),
       enc(cancelAction()),
+      enc(deployAction("aa")),
+      enc(recallAction("aa")),
     ]).toEqual([
       "d87980",
       "d87a80",
@@ -189,6 +194,8 @@ describe("vault off-chain", () => {
       "d9050180",
       "d9050280",
       "d9050380",
+      "d905049f41aaff",
+      "d905059f41aaff",
     ]);
   });
 
@@ -197,10 +204,16 @@ describe("vault off-chain", () => {
     const params: VaultParams = {
       ...PARAMS,
       yieldScript: "00".repeat(28),
-      adapters: [{ adapterHash: "11".repeat(28), stateNftPolicy: "22".repeat(28), cap: 1_000_000_000n }],
+      adapters: [
+        {
+          adapterHash: "11".repeat(28),
+          receipt: { policyId: "22".repeat(28), assetName: "72656365697074" },
+          cap: 1_000_000_000n,
+        },
+      ],
     };
     expect(serializeData(vaultParamsData(params), "Mesh")).toBe(
-      "d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff03ff",
+      "d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111d8799f581c222222222222222222222222222222222222222222222222222222224772656365697074ff1a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff0302ff",
     );
   });
 
@@ -249,13 +262,13 @@ describe("vault off-chain", () => {
     ).toBe(true);
   });
 
-  it.runIf(bundledBlueprint !== null)("wires the seven scripts", () => {
+  it.runIf(bundledBlueprint !== null)("wires the eight scripts", () => {
     const seed = { txHash: "00".repeat(32), outputIndex: 0 };
     const config = {
       seed,
       params: {
         ...PARAMS,
-        yieldScript: yieldScriptHash(bundledBlueprint!, seed, 2_000n),
+        yieldScript: yieldScriptHash(bundledBlueprint!, 2_000n),
       },
       stakePool: "33".repeat(28),
       juniorBonusBps: 2_000n,
@@ -269,9 +282,10 @@ describe("vault off-chain", () => {
         scripts.queueHash,
         scripts.ordersHash,
         scripts.lifecycleHash,
+        scripts.capitalHash,
         scripts.vaultHash,
       ]).size,
-    ).toBe(7);
+    ).toBe(8);
     // A yield hash that does not match the derived script is refused.
     expect(() =>
       vaultScripts(bundledBlueprint!, { ...config, juniorBonusBps: 0n }, 0),

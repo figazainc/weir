@@ -1,11 +1,13 @@
 //// Pro-rata yield split with a junior bonus. See `spec/vault.md`,
-//// *Yield*.
+//// *Yield split*.
 ////
-//// A withdraw-0 script the vault names by hash (`yield_script`). When
-//// a transition books yield (Harvest; Recall gains later), `vault_logic`
-//// checks the totals and that this script runs; this script checks only
-//// how the booked amount is split. It reads the amount from the state
-//// input and output, never from its redeemer.
+//// A withdraw-0 script the vault names by hash (`yield_script`). When a
+//// transition books yield (Harvest, a gainful Recall), the vault logic
+//// requires this script to run with a `YieldSplit` redeemer holding
+//// the book before booking, the amount and senior's part, and checks
+//// those match its own state change. This script checks only the
+//// split. It reads nothing else, so payouts in the same transaction do
+//// not affect it.
 ////
 //// Split of booked yield `y`:
 //// - weights are the tranches' values before booking; a tranche with
@@ -19,33 +21,17 @@
 //// Variants (e.g. a senior target rate) are new scripts and new vault
 //// instances, never upgrades.
 
-use aiken/collection/list
-use cardano/address.{Credential}
-use cardano/assets.{PolicyId}
+use cardano/address.{Credential, Script}
 use cardano/certificate.{Certificate}
-use cardano/transaction.{InlineDatum, Input, Output, Transaction}
+use cardano/transaction.{Transaction, placeholder}
 use contracts_library/withdraw_zero
-use weir/types.{VaultState, bps_denominator, is_bps, state_token_name}
+use weir/types.{YieldSplit, bps_denominator, is_bps}
 
-validator pro_rata_yield(state_policy: PolicyId, junior_bonus_bps: Int) {
-  withdraw(_redeemer: Data, _account: Credential, tx: Transaction) {
-    expect [old] = list.filter_map(
-      tx.inputs,
-      fn(i) { state_of(i.output, state_policy) },
-    )
-    expect [new] = list.filter_map(
-      tx.outputs,
-      fn(o) { state_of(o, state_policy) },
-    )
-    let senior_gain = new.senior_value - old.senior_value
-    let junior_gain = new.junior_value - old.junior_value
+validator pro_rata_yield(junior_bonus_bps: Int) {
+  withdraw(split: YieldSplit, _account: Credential, _tx: Transaction) {
     and {
       is_bps(junior_bonus_bps),
-      senior_gain == senior_share(
-        old,
-        senior_gain + junior_gain,
-        junior_bonus_bps,
-      ),
+      split.senior_part == senior_share(split, junior_bonus_bps),
     }
   }
 
@@ -58,8 +44,8 @@ validator pro_rata_yield(state_policy: PolicyId, junior_bonus_bps: Int) {
   }
 }
 
-/// The senior part of booked yield `y`; junior gets `y` minus this.
-pub fn senior_share(old: VaultState, y: Int, junior_bonus_bps: Int) -> Int {
+/// The senior part of `split.amount`; junior gets the rest.
+pub fn senior_share(split: YieldSplit, junior_bonus_bps: Int) -> Int {
   let weigh = fn(shares, value) {
     if shares == 0 {
       0
@@ -69,17 +55,17 @@ pub fn senior_share(old: VaultState, y: Int, junior_bonus_bps: Int) -> Int {
   }
   let (w_senior, w_junior) = {
     let by_value = (
-      weigh(old.senior_shares, old.senior_value),
-      weigh(old.junior_shares, old.junior_value),
+      weigh(split.senior_shares, split.senior_value),
+      weigh(split.junior_shares, split.junior_value),
     )
     if by_value.1st + by_value.2nd == 0 {
-      (old.senior_shares, old.junior_shares)
+      (split.senior_shares, split.junior_shares)
     } else {
       by_value
     }
   }
-  let pro_rata = y * w_senior / ( w_senior + w_junior )
-  let bonus = if old.junior_shares == 0 {
+  let pro_rata = split.amount * w_senior / ( w_senior + w_junior )
+  let bonus = if split.junior_shares == 0 {
     0
   } else {
     pro_rata * junior_bonus_bps / bps_denominator
@@ -87,65 +73,89 @@ pub fn senior_share(old: VaultState, y: Int, junior_bonus_bps: Int) -> Int {
   pro_rata - bonus
 }
 
-fn state_of(output: Output, state_policy: PolicyId) -> Option<VaultState> {
-  if assets.quantity_of(output.value, state_policy, state_token_name) == 1 {
-    expect InlineDatum(data) = output.datum
-    expect state: VaultState = data
-    Some(state)
-  } else {
-    None
-  }
-}
-
 // ## Tests
 
-fn book(
+/// `senior_share` of `y` for a book.
+fn split_of(
   senior_shares: Int,
   senior_value: Int,
   junior_shares: Int,
   junior_value: Int,
-) -> VaultState {
-  VaultState {
-    senior_shares,
-    junior_shares,
-    senior_value,
-    junior_value,
-    deployed: [],
-    sponsor: address.from_verification_key(#"ee"),
-    sponsor_locked: 0,
-    min_utxo: 2_000_000,
-    stake_deposit: 2_000_000,
-    wound_down: False,
-  }
+  y: Int,
+  bonus: Int,
+) -> Int {
+  senior_share(
+    YieldSplit {
+      senior_shares,
+      senior_value,
+      junior_shares,
+      junior_value,
+      amount: y,
+      senior_part: 0,
+    },
+    bonus,
+  )
 }
 
 test pro_rata_by_value() {
   // 800 : 200 split of 1_000, no bonus.
-  senior_share(book(800, 800, 200, 200), 1_000, 0) == 800
+  split_of(800, 800, 200, 200, 1_000, 0) == 800
 }
 
 test bonus_moves_senior_yield_to_junior() {
   // 20% of senior's 800 moves to junior.
-  senior_share(book(800, 800, 200, 200), 1_000, 2_000) == 640
+  split_of(800, 800, 200, 200, 1_000, 2_000) == 640
 }
 
 test rounding_goes_to_junior() {
   // 1_000 * 1 / 3 = 333.33: senior 333, junior 667.
-  senior_share(book(1, 1, 2, 2), 1_000, 0) == 333
+  split_of(1, 1, 2, 2, 1_000, 0) == 333
 }
 
 test tranche_without_shares_gets_nothing() {
   and {
-    senior_share(book(0, 0, 200, 200), 1_000, 2_000) == 0,
+    split_of(0, 0, 200, 200, 1_000, 2_000) == 0,
     // Junior has no shares: all to senior, and no bonus.
-    senior_share(book(800, 800, 0, 0), 1_000, 2_000) == 1_000,
+    split_of(800, 800, 0, 0, 1_000, 2_000) == 1_000,
   }
 }
 
 test tranche_with_shares_but_no_value_gets_nothing() {
-  senior_share(book(800, 800, 200, 0), 1_000, 0) == 1_000
+  split_of(800, 800, 200, 0, 1_000, 0) == 1_000
 }
 
 test no_value_anywhere_splits_by_shares() {
-  senior_share(book(300, 0, 100, 0), 1_000, 0) == 750
+  split_of(300, 0, 100, 0, 1_000, 0) == 750
+}
+
+test withdraw_checks_the_split() {
+  pro_rata_yield.withdraw(
+    2_000,
+    YieldSplit {
+      senior_shares: 800,
+      senior_value: 800,
+      junior_shares: 200,
+      junior_value: 200,
+      amount: 1_000,
+      senior_part: 640,
+    },
+    Script(#"00"),
+    placeholder,
+  )
+}
+
+test withdraw_rejects_a_wrong_split() fail {
+  pro_rata_yield.withdraw(
+    2_000,
+    YieldSplit {
+      senior_shares: 800,
+      senior_value: 800,
+      junior_shares: 200,
+      junior_value: 200,
+      amount: 1_000,
+      senior_part: 800,
+    },
+    Script(#"00"),
+    placeholder,
+  )
 }

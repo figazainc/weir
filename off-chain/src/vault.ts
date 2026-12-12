@@ -55,6 +55,7 @@ import {
   type SettingsInput,
   type SettingsRef,
 } from "./settings.js";
+import { type NodeProvider, waitForTx } from "./node.js";
 
 // Off-chain side of the vault scripts (spec/vault.md, *Script wiring*,
 // *Create*, *Deposit*). Field order of every Data encoding must match
@@ -87,16 +88,18 @@ export type VaultParams = {
   maxValidityWidth: bigint;
   /** Who may fill deposit orders; Settings' operator replaces it. */
   operator: Credential;
-  /** Queue entries a Fill must pay, when that many are payable. */
+  /** Queue entries a Fill or Recall must pay, when that many are payable. */
   fillBatch: bigint;
+  /** Most positions `deployed` may hold. */
+  maxDeployedEntries: bigint;
 };
 
 /** One lending adapter a vault may use. Mirrors on-chain `AdapterEntry`. */
 export type AdapterEntry = {
   /** The adapter's withdraw-0 script hash (hex). */
   adapterHash: string;
-  /** Policy of the NFT that authenticates the protocol's state UTxO (hex). */
-  stateNftPolicy: string;
+  /** The protocol's receipt token; positions are held as these. */
+  receipt: AssetId;
   /** Most principal the vault may hold at this adapter. */
   cap: bigint;
 };
@@ -159,13 +162,17 @@ export type QueueElement =
   | { kind: "root"; tranche: Tranche; minUtxo: bigint; next: QueueLink }
   | { kind: "node"; key: string; entry: QueueEntry; next: QueueLink };
 
-/** On-chain `VaultState`. `deployed` stays empty until deployments exist. */
+/** A position at one adapter: principal at cost, receipts held. */
+export type Position = { principal: bigint; receipts: bigint };
+
+/** On-chain `VaultState`. */
 export type VaultState = {
   seniorShares: bigint;
   juniorShares: bigint;
   seniorValue: bigint;
   juniorValue: bigint;
-  deployed: [string, bigint][];
+  /** Positions by adapter hash, in on-chain order. */
+  deployed: [string, Position][];
   /** Bech32 address. */
   sponsor: string;
   sponsorLocked: bigint;
@@ -199,7 +206,9 @@ export function vaultParamsData(p: VaultParams): Data {
     p.minJuniorBps,
     p.minReserveBps,
     p.yieldScript,
-    p.adapters.map((a) => mConStr0([a.adapterHash, a.stateNftPolicy, a.cap])),
+    p.adapters.map((a) =>
+      mConStr0([a.adapterHash, assetData(a.receipt), a.cap]),
+    ),
     optionData(p.settings, assetData),
     p.maturity,
     p.juniorNotice,
@@ -207,6 +216,7 @@ export function vaultParamsData(p: VaultParams): Data {
     p.maxValidityWidth,
     credentialToData(p.operator),
     p.fillBatch,
+    p.maxDeployedEntries,
   ]);
 }
 
@@ -216,7 +226,9 @@ export function vaultStateData(s: VaultState): Data {
     s.juniorShares,
     s.seniorValue,
     s.juniorValue,
-    new Map<Data, Data>(s.deployed),
+    new Map<Data, Data>(
+      s.deployed.map(([hash, p]) => [hash, mConStr0([p.principal, p.receipts])]),
+    ),
     addressToData(s.sponsor),
     s.sponsorLocked,
     s.minUtxo,
@@ -275,6 +287,23 @@ export const closeAction = (): Data => mConStr(7, []);
 export const harvestAction = (): Data => mConStr(8, []);
 export const placeOrderAction = (): Data => mConStr(9, []);
 export const cancelAction = (): Data => mConStr(10, []);
+export const deployAction = (adapter: string): Data => mConStr(11, [adapter]);
+export const recallAction = (adapter: string): Data => mConStr(12, [adapter]);
+
+/** On-chain `YieldSplit`: the yield script's redeemer. */
+export const yieldSplitData = (
+  before: VaultState,
+  amount: bigint,
+  seniorPart: bigint,
+): Data =>
+  mConStr0([
+    before.seniorShares,
+    before.seniorValue,
+    before.juniorShares,
+    before.juniorValue,
+    amount,
+    seniorPart,
+  ]);
 
 const VOID = mConStr0([]);
 
@@ -289,13 +318,14 @@ export type ScriptName =
   | "queue"
   | "orders"
   | "lifecycle"
+  | "capital"
   | "vault";
 
 /** A script attached to a transaction, or held in a reference output. */
 type ScriptInput = Parameters<typeof spend.plutus>[0]["script"];
 
 /** Which logic script checks an action (on-chain `logic_for`). */
-export type LogicGroup = "queue" | "orders" | "lifecycle";
+export type LogicGroup = "queue" | "orders" | "lifecycle" | "capital";
 
 export type VaultScripts = {
   /** `vault_state(seed)`: the state NFT policy. */
@@ -304,7 +334,7 @@ export type VaultScripts = {
   /** `vault_stake(state_policy, settings, stake_pool)`. */
   stake: PlutusScript;
   stakeHash: string;
-  /** `pro_rata_yield(state_policy, junior_bonus_bps)`. */
+  /** `pro_rata_yield(junior_bonus_bps)`. */
   yield: PlutusScript;
   yieldHash: string;
   /** Logic scripts, each `(params, state_policy, stake_script)`. */
@@ -314,6 +344,8 @@ export type VaultScripts = {
   ordersHash: string;
   lifecycle: PlutusScript;
   lifecycleHash: string;
+  capital: PlutusScript;
+  capitalHash: string;
   /** `vault(state_policy, stake_script, logic)`. */
   vault: PlutusScript;
   vaultHash: string;
@@ -355,7 +387,6 @@ export function vaultScripts(
   ]);
   const stakeHash = resolveScriptHash(stake.code, stake.version);
   const yieldScript = applied(blueprint, "pro_rata_yield.withdraw", [
-    statePolicy,
     config.juniorBonusBps,
   ]);
   const yieldHash = resolveScriptHash(yieldScript.code, yieldScript.version);
@@ -374,10 +405,11 @@ export function vaultScripts(
   const [queue, queueHash] = logic("queue_logic.withdraw");
   const [orders, ordersHash] = logic("order_logic.withdraw");
   const [lifecycle, lifecycleHash] = logic("lifecycle_logic.withdraw");
+  const [capital, capitalHash] = logic("capital_logic.withdraw");
   const vault = applied(blueprint, "vault.withdraw", [
     statePolicy,
     stakeHash,
-    mConStr0([queueHash, ordersHash, lifecycleHash]),
+    mConStr0([queueHash, ordersHash, lifecycleHash, capitalHash]),
   ]);
   const vaultHash = resolveScriptHash(vault.code, vault.version);
   const { address } = serializePlutusScript(vault, stakeHash, networkId, true);
@@ -394,6 +426,8 @@ export function vaultScripts(
     ordersHash,
     lifecycle,
     lifecycleHash,
+    capital,
+    capitalHash,
     vault,
     vaultHash,
     address,
@@ -404,6 +438,7 @@ export function vaultScripts(
       queue,
       orders,
       lifecycle,
+      capital,
       vault,
     },
   };
@@ -412,12 +447,9 @@ export function vaultScripts(
 /** The yield script hash a vault's `params.yieldScript` must hold. */
 export function yieldScriptHash(
   blueprint: Blueprint,
-  seed: OutRef,
   juniorBonusBps: bigint,
 ): string {
-  const state = applied(blueprint, "vault_state.mint", [outputRefToData(seed)]);
   const script = applied(blueprint, "pro_rata_yield.withdraw", [
-    resolveScriptHash(state.code, state.version),
     juniorBonusBps,
   ]);
   return resolveScriptHash(script.code, script.version);
@@ -455,8 +487,16 @@ function withTranche(
 }
 
 export function reserveOf(s: VaultState): bigint {
-  const deployed = s.deployed.reduce((sum, [, amount]) => sum + amount, 0n);
+  const deployed = s.deployed.reduce((sum, [, p]) => sum + p.principal, 0n);
   return s.seniorValue + s.juniorValue - deployed;
+}
+
+/** `reserve * 10_000 >= min_reserve_bps * total`. */
+export function reserveFloorHolds(params: VaultParams, s: VaultState): boolean {
+  return (
+    reserveOf(s) * 10_000n >=
+    params.minReserveBps * (s.seniorValue + s.juniorValue)
+  );
 }
 
 export function juniorFloorHolds(params: VaultParams, s: VaultState): boolean {
@@ -478,6 +518,11 @@ function stateValue(scripts: VaultScripts, params: VaultParams, s: VaultState) {
   if (params.asset.policyId === "") value.lovelace = s.minUtxo + reserve;
   else if (reserve > 0n)
     value[params.asset.policyId + params.asset.assetName] = reserve;
+  for (const [hash, p] of s.deployed) {
+    const entry = params.adapters.find((a) => a.adapterHash === hash);
+    if (entry === undefined) throw new Error(`Unknown adapter ${hash}`);
+    value[entry.receipt.policyId + entry.receipt.assetName] = p.receipts;
+  }
   return value;
 }
 
@@ -521,6 +566,7 @@ export const PUBLISH_BATCHES: ScriptName[][] = [
   ["queue"],
   ["orders"],
   ["lifecycle"],
+  ["capital"],
 ];
 
 /**
@@ -584,6 +630,8 @@ export async function registerVault(
   scripts: VaultScripts,
   /** Script hashes already registered (see `alreadyRegistered`). */
   registered: string[] = [],
+  /** Adapter withdraw-0 scripts to register too, if not yet. */
+  adapters: string[] = [],
 ): Promise<BuiltTx | null> {
   // Registration needs no witness, so someone may have done it already.
   // Indexers do not report it reliably; the ledger's rejection does.
@@ -593,6 +641,8 @@ export async function registerVault(
     scripts.queueHash,
     scripts.ordersHash,
     scripts.lifecycleHash,
+    scripts.capitalHash,
+    ...adapters,
   ].filter((hash) => !registered.includes(hash));
   if (missing.length === 0) return null;
   const builder = new TxBuilder({
@@ -613,15 +663,58 @@ export async function registerVault(
  * The lovelace the state UTxO must hold for the sponsor: the ledger
  * minimum for a state output whose datum records that same amount.
  */
+/** Integers in the sizing draft: an upper bound while below 2^64. */
+const SIZING_INT = 2n ** 64n - 1n;
+
+/**
+ * The state UTxO's `min_utxo`, sized at Create for the largest state
+ * it can reach (spec *min-UTxO headroom*): `max_deployed_entries`
+ * positions, each holding a receipt token under its own policy with
+ * the longest allowed asset names, the vault asset held, and every
+ * integer at `SIZING_INT`. The draft is for sizing only.
+ */
 async function sponsorMinUtxo(
   fetcher: IFetcher,
   scripts: VaultScripts,
   params: VaultParams,
   state: VaultState,
 ): Promise<bigint> {
-  return fixedPointMinUtxo(fetcher, (minUtxo) =>
-    stateOutput(scripts, params, { ...state, minUtxo }),
-  );
+  const names = params.adapters
+    .map((a) => a.receipt.assetName)
+    .sort((x, y) => y.length - x.length)
+    .slice(0, Number(params.maxDeployedEntries));
+  const policy = (i: number) => i.toString(16).padStart(56, "0");
+  const largest = (minUtxo: bigint) => {
+    const value: Record<string, bigint> = {
+      lovelace: minUtxo,
+      [scripts.statePolicy + STATE_TOKEN]: 1n,
+    };
+    if (params.asset.policyId !== "")
+      value[params.asset.policyId + params.asset.assetName] = SIZING_INT;
+    names.forEach((name, i) => {
+      value[policy(i + 1) + name] = SIZING_INT;
+    });
+    const draft: VaultState = {
+      ...state,
+      seniorShares: SIZING_INT,
+      juniorShares: SIZING_INT,
+      seniorValue: SIZING_INT,
+      juniorValue: SIZING_INT,
+      sponsorLocked: SIZING_INT,
+      stakeDeposit: SIZING_INT,
+      deployed: names.map((_, i) => [
+        policy(i + 1),
+        { principal: SIZING_INT, receipts: SIZING_INT },
+      ]),
+      minUtxo,
+    };
+    return output({
+      address: scripts.address,
+      value,
+      datum: { type: "inline", data: vaultStateData(draft) },
+    });
+  };
+  return fixedPointMinUtxo(fetcher, largest);
 }
 
 /**
@@ -968,48 +1061,16 @@ export async function fillOrders(
   }
 
   // Pay the queue on that book, exactly as the contract requires.
-  const seniors = await readQueue(input.provider, scripts, "senior", networkId);
-  const tranche: Tranche = seniors.linked.length > 0 ? "senior" : "junior";
-  const queue =
-    tranche === "senior"
-      ? seniors
-      : await readQueue(input.provider, scripts, "junior", networkId);
-  const payable = (n: QueueNodeItem, at: VaultState) => {
-    if (payableFrom(params, n.entry) > from) return false;
-    if (tranche === "senior") return true;
-    const [shares, value] = trancheBook(at, tranche);
-    const amount = (n.entry.shares * value) / shares;
-    return juniorFloorHolds(
-      params,
-      withTranche(at, tranche, shares - n.entry.shares, value - amount),
-    );
-  };
-  const nodes: QueueNodeItem[] = [];
-  const amounts: bigint[] = [];
-  let final = book;
-  for (const n of queue.linked) {
-    if (nodes.length === Number(params.fillBatch) || !payable(n, final)) break;
-    const [shares, value] = trancheBook(final, tranche);
-    const amount = (n.entry.shares * value) / shares;
-    final = withTranche(final, tranche, shares - n.entry.shares, value - amount);
-    nodes.push(n);
-    amounts.push(amount);
-  }
-  // Reference inputs proving where paying stopped (spec *Fill*).
-  const proofs: UTxO[] = [];
-  const nextUnpaid = queue.linked[nodes.length];
-  if (nodes.length === 0) {
-    proofs.push(seniors.root.utxo);
-    if (tranche === "junior") {
-      proofs.push(queue.root.utxo);
-    }
-    if (nextUnpaid !== undefined) proofs.push(nextUnpaid.utxo);
-  } else {
-    if (tranche === "junior") proofs.push(seniors.root.utxo);
-    if (nodes.length < Number(params.fillBatch) && nextUnpaid !== undefined)
-      proofs.push(nextUnpaid.utxo);
-  }
-
+  const plan = await planPayment(
+    input.provider,
+    scripts,
+    params,
+    networkId,
+    book,
+    from,
+    false,
+  );
+  const { tranche, nodes, amounts, final, proofs } = plan;
   let settingsUtxo: UTxO | undefined;
   let operator = params.operator;
   if (params.settings !== null) {
@@ -1054,20 +1115,15 @@ export async function fillOrders(
   };
   const spendVault = (utxo: UTxO) =>
     spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
-  const root =
-    nodes.length > 0
-      ? await continuedOutput(
-          input.provider,
-          scripts,
-          queue.root.element,
-          nodes.at(-1)!.next,
-        )
-      : undefined;
+  const root = plan.root;
   const parts: PartEntry[] = [
     spendVault(current.utxo),
     ...orders.map((o) => spendVault(o.utxo)),
     ...(root !== undefined
-      ? [spendVault(queue.root.utxo), ...nodes.map((n) => spendVault(n.utxo))]
+      ? [
+          spendVault(plan.queue.root.utxo),
+          ...nodes.map((n) => spendVault(n.utxo)),
+        ]
       : []),
     mint.plutus({
       script: scripts.sources.vault,
@@ -1090,6 +1146,382 @@ export async function fillOrders(
   ];
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, filled, paid };
+}
+
+type PaymentPlan = {
+  tranche: Tranche;
+  queue: Awaited<ReturnType<typeof readQueue>>;
+  nodes: QueueNodeItem[];
+  amounts: bigint[];
+  /** The book after paying. */
+  final: VaultState;
+  /** Reference inputs proving where paying stopped. */
+  proofs: UTxO[];
+  /** The root's continuation, when paying. */
+  root?: Awaited<ReturnType<typeof continuedOutput>>;
+};
+
+/**
+ * Plan paying the queue on `book` as the contract requires of Fill and
+ * Recall: up to `fill_batch` entries of one tranche, stopping early
+ * only at an entry that is not payable. `stalledOk`: an entry the
+ * reserve cannot cover counts as not payable (Recall only).
+ */
+async function planPayment(
+  provider: SettingsInput["provider"],
+  scripts: VaultScripts,
+  params: VaultParams,
+  networkId: number,
+  book: VaultState,
+  from: number,
+  stalledOk: boolean,
+): Promise<PaymentPlan> {
+  const seniors = await readQueue(provider, scripts, "senior", networkId);
+  const tranche: Tranche = seniors.linked.length > 0 ? "senior" : "junior";
+  const queue =
+    tranche === "senior"
+      ? seniors
+      : await readQueue(provider, scripts, "junior", networkId);
+  const payable = (n: QueueNodeItem, at: VaultState) => {
+    const [shares, value] = trancheBook(at, tranche);
+    const amount = (n.entry.shares * value) / shares;
+    if (stalledOk && amount > reserveOf(at)) return false;
+    if (tranche === "senior" || at.woundDown)
+      return Number(n.entry.insertedAt + params.admitDelay) <= from;
+    if (payableFrom(params, n.entry) > from) return false;
+    return juniorFloorHolds(
+      params,
+      withTranche(at, tranche, shares - n.entry.shares, value - amount),
+    );
+  };
+  const nodes: QueueNodeItem[] = [];
+  const amounts: bigint[] = [];
+  let final = book;
+  for (const n of queue.linked) {
+    if (nodes.length === Number(params.fillBatch) || !payable(n, final)) break;
+    const [shares, value] = trancheBook(final, tranche);
+    const amount = (n.entry.shares * value) / shares;
+    final = withTranche(final, tranche, shares - n.entry.shares, value - amount);
+    nodes.push(n);
+    amounts.push(amount);
+  }
+  const proofs: UTxO[] = [];
+  const nextUnpaid = queue.linked[nodes.length];
+  if (nodes.length === 0) {
+    proofs.push(seniors.root.utxo);
+    if (tranche === "junior") proofs.push(queue.root.utxo);
+    if (nextUnpaid !== undefined) proofs.push(nextUnpaid.utxo);
+  } else {
+    if (tranche === "junior") proofs.push(seniors.root.utxo);
+    if (nodes.length < Number(params.fillBatch) && nextUnpaid !== undefined)
+      proofs.push(nextUnpaid.utxo);
+  }
+  const root =
+    nodes.length > 0
+      ? await continuedOutput(
+          provider,
+          scripts,
+          queue.root.element,
+          nodes.at(-1)!.next,
+        )
+      : undefined;
+  return { tranche, queue, nodes, amounts, final, proofs, root };
+}
+
+/** The parts spending and continuing the queue under a payment plan. */
+function paymentParts(
+  scripts: VaultScripts,
+  params: VaultParams,
+  plan: PaymentPlan,
+): { inputs: PartEntry[]; outputs: PartEntry[]; burns: Record<string, bigint> } {
+  const spendVault = (utxo: UTxO) =>
+    spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
+  const burns: Record<string, bigint> = {};
+  if (plan.root === undefined)
+    return {
+      inputs: [],
+      outputs: [],
+      burns,
+    };
+  const burned = plan.nodes.reduce((sum, n) => sum + n.entry.shares, 0n);
+  burns[SHARE_TOKEN[plan.tranche]] = -burned;
+  for (const n of plan.nodes) burns[queueNodeName(n.key)] = -1n;
+  return {
+    inputs: [
+      spendVault(plan.queue.root.utxo),
+      ...plan.nodes.map((n) => spendVault(n.utxo)),
+    ],
+    outputs: [
+      plan.root.part,
+      ...plan.nodes.map((n, i) =>
+        output({
+          address: n.entry.owner,
+          value: assetValue(params, n.entry.minUtxo, plan.amounts[i]!),
+        }),
+      ),
+    ],
+    burns,
+  };
+}
+
+// ## Deploy and Recall
+
+/**
+ * An adapter's off-chain side: the protocol parts of a Deploy or
+ * Recall, including the adapter's withdrawal with its `AdapterCall`.
+ */
+export type OffChainAdapter = {
+  /** The adapter's withdraw-0 script hash. */
+  hash: string;
+  /** Receipts the protocol mints now for supplying `amount`. */
+  quoteSupply(amount: bigint): Promise<bigint>;
+  /** What the protocol pays now for redeeming `receipts`. */
+  quoteRedeem(receipts: bigint): Promise<bigint>;
+  /** Parts supplying `amount` for `receipts`, for vault `vaultHash`. */
+  supplyParts(
+    vaultHash: string,
+    amount: bigint,
+    receipts: bigint,
+  ): Promise<PartEntry[]>;
+  /** Parts redeeming `receipts` for `amount`, for vault `vaultHash`. */
+  redeemParts(
+    vaultHash: string,
+    receipts: bigint,
+    amount: bigint,
+  ): Promise<PartEntry[]>;
+};
+
+/** On-chain `AdapterCall`. */
+export const adapterCallData = (
+  vaultHash: string,
+  action:
+    | { kind: "supply"; amount: bigint; receipts: bigint }
+    | { kind: "redeem"; receipts: bigint; amount: bigint },
+): Data =>
+  mConStr0([
+    vaultHash,
+    action.kind === "supply"
+      ? mConStr0([action.amount, action.receipts])
+      : mConStr1([action.receipts, action.amount]),
+  ]);
+
+/** Validity window of a Deploy or Recall, capped at `max_validity_width`. */
+export const CAPITAL_TTL_MS = 180_000;
+
+/** `deployed` with `adapter`'s position set; a new one goes last. */
+function withPosition(
+  deployed: [string, Position][],
+  adapter: string,
+  position: Position | null,
+): [string, Position][] {
+  if (position === null) return deployed.filter(([h]) => h !== adapter);
+  return deployed.some(([h]) => h === adapter)
+    ? deployed.map(([h, p]) => [h, h === adapter ? position : p])
+    : [...deployed, [adapter, position]];
+}
+
+/**
+ * Build a Deploy (spec *Deploy*): the operator moves `amount` of
+ * reserve into `adapter`'s protocol. Refused on-chain while any queue
+ * entry is payable or waiting on a Recall; the reference inputs here
+ * prove none is. The wallet must be the operator (or pass `authorizer`).
+ */
+export async function deployToAdapter(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    params: VaultParams;
+    adapter: OffChainAdapter;
+    amount: bigint;
+    settings?: SettingsRef;
+    authorizer?: ScriptAuthorizer;
+    now?: number;
+    ttlMs?: number;
+  },
+): Promise<{ built: BuiltTx; receipts: bigint }> {
+  const { scripts, params, adapter, amount } = input;
+  const networkId = networkConfig(input.network).networkId;
+  const current = await readVault(input.provider, scripts, networkId);
+  if (current === undefined) throw new Error("Vault state UTxO not found");
+  const old = current.state;
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const from = slotStart(
+    builder,
+    input.now ?? (await chainTime(input.provider)),
+  );
+  const width = Math.min(
+    input.ttlMs ?? CAPITAL_TTL_MS,
+    Number(params.maxValidityWidth),
+  );
+  const until = Math.min(from + width, Number(params.maturity) - 1);
+  const receipts = await adapter.quoteSupply(amount);
+  const held = old.deployed.find(([h]) => h === adapter.hash)?.[1] ?? {
+    principal: 0n,
+    receipts: 0n,
+  };
+  const next: VaultState = {
+    ...old,
+    deployed: withPosition(old.deployed, adapter.hash, {
+      principal: held.principal + amount,
+      receipts: held.receipts + receipts,
+    }),
+  };
+  if (!reserveFloorHolds(params, next))
+    throw new Error("Deploy would break the reserve floor");
+  const plan = await planPayment(
+    input.provider,
+    scripts,
+    params,
+    networkId,
+    next,
+    from,
+    false,
+  );
+  if (plan.nodes.length > 0)
+    throw new Error("A queue entry is payable: settle before deploying");
+
+  let settingsUtxo: UTxO | undefined;
+  let operator = params.operator;
+  if (params.settings !== null) {
+    if (input.settings === undefined)
+      throw new Error("This vault needs its Settings ref");
+    settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
+    if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
+    operator = decodeSettingsOperator(settingsUtxo);
+  }
+  const parts: PartEntry[] = [
+    spendVaultUtxo(scripts, current.utxo),
+    ...vaultLogic(scripts, "capital", deployAction(adapter.hash)),
+    ...(await adapter.supplyParts(scripts.vaultHash, amount, receipts)),
+    stateOutput(scripts, params, next),
+    settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
+    ...plan.proofs.map((utxo) => referenceInput({ utxo })),
+    ...authorizationParts(operator, input.authorizer),
+    validity({ from, until }),
+  ];
+  return { built: await builder.build(parts, { payer: input.wallet }), receipts };
+}
+
+/**
+ * Build a Recall (spec *Recall*): anyone redeems `receipts` (default:
+ * the whole position) at `adapter`, books the gain or loss, and pays
+ * the queue as Fill does. On-chain it needs the vault wound down, the
+ * reserve below its floor, or the queue's head short of reserve.
+ */
+export async function recallFromAdapter(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    params: VaultParams;
+    adapter: OffChainAdapter;
+    juniorBonusBps: bigint;
+    receipts?: bigint;
+    now?: number;
+    ttlMs?: number;
+  },
+): Promise<{
+  built: BuiltTx;
+  amount: bigint;
+  gain: bigint;
+  paid: QueueEntry[];
+}> {
+  const { scripts, params, adapter } = input;
+  const networkId = networkConfig(input.network).networkId;
+  const current = await readVault(input.provider, scripts, networkId);
+  if (current === undefined) throw new Error("Vault state UTxO not found");
+  const old = current.state;
+  const position = old.deployed.find(([h]) => h === adapter.hash)?.[1];
+  if (position === undefined) throw new Error("Nothing deployed at adapter");
+  const receipts = input.receipts ?? position.receipts;
+  if (receipts <= 0n || receipts > position.receipts)
+    throw new Error("Bad receipt amount");
+  const amount = await adapter.quoteRedeem(receipts);
+  const retired =
+    receipts === position.receipts
+      ? position.principal
+      : (position.principal * receipts) / position.receipts;
+  const moved: VaultState = {
+    ...old,
+    deployed: withPosition(
+      old.deployed,
+      adapter.hash,
+      receipts === position.receipts
+        ? null
+        : {
+            principal: position.principal - retired,
+            receipts: position.receipts - receipts,
+          },
+    ),
+  };
+  const gain = amount - retired;
+  let booked: VaultState;
+  let seniorPart = 0n;
+  if (gain > 0n) {
+    seniorPart = yieldSeniorShare(moved, gain, input.juniorBonusBps);
+    booked = {
+      ...moved,
+      seniorValue: moved.seniorValue + seniorPart,
+      juniorValue: moved.juniorValue + gain - seniorPart,
+    };
+  } else {
+    const loss = -gain;
+    const junior = loss < moved.juniorValue ? loss : moved.juniorValue;
+    booked = {
+      ...moved,
+      juniorValue: moved.juniorValue - junior,
+      seniorValue: moved.seniorValue - (loss - junior),
+    };
+  }
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const from = slotStart(
+    builder,
+    input.now ?? (await chainTime(input.provider)),
+  );
+  const width = Math.min(
+    input.ttlMs ?? CAPITAL_TTL_MS,
+    Number(params.maxValidityWidth),
+  );
+  const plan = await planPayment(
+    input.provider,
+    scripts,
+    params,
+    networkId,
+    booked,
+    from,
+    true,
+  );
+  const queueParts = paymentParts(scripts, params, plan);
+  // With nothing paid, the proofs include the head node, which the
+  // contract also reads when the head being short is the reason.
+  const parts: PartEntry[] = [
+    spendVaultUtxo(scripts, current.utxo),
+    ...queueParts.inputs,
+    ...vaultLogic(scripts, "capital", recallAction(adapter.hash)),
+    gain > 0n && yieldWithdrawal(scripts, moved, gain, seniorPart),
+    Object.keys(queueParts.burns).length > 0 &&
+      mint.plutus({
+        script: scripts.sources.vault,
+        redeemer: { data: VOID },
+        assets: queueParts.burns,
+      }),
+    // Positional: state, root, payouts.
+    stateOutput(scripts, params, plan.final),
+    ...queueParts.outputs,
+    // After the positional outputs: the protocol's own parts.
+    ...(await adapter.redeemParts(scripts.vaultHash, receipts, amount)),
+    ...plan.proofs.map((utxo) => referenceInput({ utxo })),
+    validity({ from, until: from + width }),
+  ];
+  return {
+    built: await builder.build(parts, { payer: input.wallet }),
+    amount,
+    gain,
+    paid: plan.nodes.map((n) => n.entry),
+  };
 }
 
 /**
@@ -1801,6 +2233,38 @@ export function alreadyRegistered(error: unknown): string[] {
 }
 
 /**
+ * Register the vault's credentials and `adapters`, then wait for the
+ * transaction. Credentials the ledger reports as already registered
+ * are dropped and the registration is rebuilt: the yield script and
+ * adapters are shared between vaults, and anyone may register a
+ * credential. Any other rejection is rethrown.
+ */
+export async function registerVaultSkipping(
+  input: SettingsInput,
+  scripts: VaultScripts,
+  adapters: string[] = [],
+  registered: string[] = [],
+): Promise<void> {
+  for (;;) {
+    const built = await registerVault(input, scripts, registered, adapters);
+    if (built === null) return;
+    await built.sign();
+    try {
+      await built.submit();
+    } catch (error) {
+      const skip = alreadyRegistered(error).filter(
+        (h) => !registered.includes(h),
+      );
+      if (skip.length === 0) throw error;
+      registered = [...registered, ...skip];
+      continue;
+    }
+    await waitForTx(input.provider as NodeProvider, built.txHash);
+    return;
+  }
+}
+
+/**
  * The indexer's account record, or null if it has none (never
  * registered, or deregistered). Any other error is rethrown.
  */
@@ -1845,11 +2309,7 @@ export async function harvestVault(
         redeemer: { data: VOID },
         amount: rewards,
       }),
-      withdrawal.plutus({
-        script: scripts.sources.yield,
-        redeemer: { data: VOID },
-        amount: 0n,
-      }),
+      yieldWithdrawal(scripts, old, rewards, seniorGain),
       stateOutput(scripts, params, next),
       validity({ from, until: from + (input.ttlMs ?? LIFECYCLE_TTL_MS) }),
     ],
@@ -1857,6 +2317,19 @@ export async function harvestVault(
   );
   return { built, rewards, seniorGain };
 }
+
+/** Run the yield script on booking `amount`, `seniorPart` to senior. */
+const yieldWithdrawal = (
+  scripts: VaultScripts,
+  before: VaultState,
+  amount: bigint,
+  seniorPart: bigint,
+) =>
+  withdrawal.plutus({
+    script: scripts.sources.yield,
+    redeemer: { data: yieldSplitData(before, amount, seniorPart) },
+    amount: 0n,
+  });
 
 // ## Decoding
 
@@ -1910,7 +2383,10 @@ export function decodeVaultState(
     juniorShares: int(f[1]),
     seniorValue: int(f[2]),
     juniorValue: int(f[3]),
-    deployed: (f[4]?.map ?? []).map(({ k, v }) => [k.bytes ?? "", int(v)]),
+    deployed: (f[4]?.map ?? []).map(({ k, v }) => {
+      const [principal, receipts] = fields(v, 0, 2);
+      return [k.bytes ?? "", { principal: int(principal), receipts: int(receipts) }];
+    }),
     sponsor: serializeAddressObj(f[5] as never, networkId),
     sponsorLocked: int(f[6]),
     minUtxo: int(f[7]),

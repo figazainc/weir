@@ -11,7 +11,7 @@ use aiken/collection/pairs
 use aiken/crypto.{ScriptHash}
 use aiken/interval.{Finite, Interval}
 use aiken/option
-use cardano/address.{Address, Inline, Script}
+use cardano/address.{Address, Credential, Inline, Script}
 use cardano/assets.{Assets, PolicyId}
 use cardano/certificate.{
   AlwaysAbstain, DelegateBoth, DelegateCredential, RegisterAndDelegateCredential,
@@ -23,11 +23,12 @@ use cardano/transaction.{
 use contracts_library/authorization
 use weir/settings
 use weir/types.{
-  Admit, Cancel, Close, Create, DepositOrder, Fill, Harvest, Junior, LogicCall,
-  PlaceOrder, QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release,
-  Request, Senior, Settle, Tranche, VaultAction, VaultAsset, VaultParams,
-  VaultState, WindDown, bps_denominator, genesis_token_name, is_lovelace,
-  is_payable_address, is_request_time, junior_token_name, lovelace,
+  AdapterAction, AdapterCall, Admit, Cancel, Close, Create, Deploy, DepositOrder,
+  Fill, Harvest, Junior, LogicCall, PlaceOrder, Position, QueueElement,
+  QueueEntry, QueueLink, QueueNode, QueueRoot, Recall, Redeem, Release, Request,
+  Senior, Settle, Supply, Tranche, VaultAction, VaultAsset, VaultParams,
+  VaultState, WindDown, YieldSplit, bps_denominator, genesis_token_name,
+  is_lovelace, is_payable_address, is_request_time, junior_token_name, lovelace,
   order_token_name, params_are_valid, position, queue_end, queue_node_key,
   queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
   share_token_name, sorts_before, state_token_name,
@@ -67,6 +68,8 @@ pub type LogicScripts {
   orders: ScriptHash,
   /// Create, WindDown, Release, Close, Harvest.
   lifecycle: ScriptHash,
+  /// Deploy, Recall.
+  capital: ScriptHash,
 }
 
 /// The logic script that checks `action`.
@@ -75,6 +78,7 @@ pub fn logic_for(logic: LogicScripts, action: VaultAction) -> ScriptHash {
     Request { .. } | Admit { .. } | Settle { .. } -> logic.queue
     PlaceOrder | Fill | Cancel -> logic.orders
     Create | WindDown | Release | Close | Harvest -> logic.lifecycle
+    Deploy { .. } | Recall { .. } -> logic.capital
   }
 }
 
@@ -165,6 +169,20 @@ pub fn validate_lifecycle(
   }
 }
 
+/// Capital logic: Deploy, Recall. Any other action fails.
+pub fn validate_capital(
+  params: VaultParams,
+  wiring: Wiring,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  when action is {
+    Deploy { adapter } -> deploy(params, wiring, adapter, tx)
+    Recall { adapter } -> recall(params, wiring, adapter, tx)
+    _ -> False
+  }
+}
+
 /// The guards plus the action's logic, as one check (tests).
 pub fn validate(
   params: VaultParams,
@@ -179,7 +197,12 @@ pub fn validate(
       wiring,
       action,
       tx,
-    ) || validate_lifecycle(params, wiring, action, tx),
+    ) || validate_lifecycle(params, wiring, action, tx) || validate_capital(
+      params,
+      wiring,
+      action,
+      tx,
+    ),
   }
 }
 
@@ -315,93 +338,34 @@ pub fn fill(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
   )
   expect [state_output, ..rest] = tx.outputs
   let new = state_from_output(state_output, params, wiring)
-  let (paid, root_output, payouts, share_outputs) = when queue_inputs is {
-    [] -> (None, None, [], rest)
-    _ -> {
-      let elements = list.map(
-        queue_inputs,
-        fn(input) { element_from_input(input, wiring) },
-      )
-      expect ([root], nodes) = list.partition(elements, is_root)
-      expect [] != nodes
-      expect [root_output, ..later] = rest
-      let count = list.length(nodes)
-      (
-        Some((root, nodes)),
-        Some(root_output),
-        list.take(later, count),
-        list.drop(later, count),
-      )
-    }
-  }
+  let (paid, root_output, payouts, share_outputs) = split_queue(
+    queue_inputs,
+    rest,
+    wiring,
+  )
   let (book, minted) = fill_in_order(wiring.own, orders, share_outputs, old)
-  let operator = when params.settings is {
-    None -> params.operator
-    Some(nft) -> settings.read(tx, nft).operator
-  }
-  let paid_ok = when paid is {
-    None -> nothing_payable(params, wiring, book, lower, tx)
-    Some((root, nodes)) -> {
-      expect QueueRoot { tranche, next: first, .. } = root
-      expect Some(root_output) = root_output
-      let (in_order, rest_link) = walk(first, nodes)
-      let (shares, value) = tranche_book(book, tranche)
-      let (shares, value, burned) = pay_in_order(
-        params,
-        tranche,
-        in_order,
-        payouts,
-        shares,
-        value,
-        0,
-        tranche == Junior,
-        lower,
-      )
-      let final = with_tranche(book, tranche, shares, value)
-      and {
-        when tranche is {
-          Senior -> True
-          Junior -> senior_queue_is_empty(tx, wiring)
-        },
-        continues(root, root_output, rest_link, wiring),
-        new == final,
-        list.length(in_order) == params.fill_batch || !payable_at(
-          params,
-          wiring,
-          tranche,
-          rest_link,
-          final,
-          lower,
-          tx,
-        ),
-        mints(tx, wiring.own) == fill_mints(
-          wiring.own,
-          minted,
-          list.length(orders),
-          Some((tranche, in_order, burned)),
-        ),
-        tranche == Senior || junior_floor_holds(params, new),
-      }
-    }
-  }
+  // Strict: a head waiting on a Recall also blocks Fill, so the
+  // operator cannot keep the Recall out.
+  let (final, burned) = pay_queue(
+    params,
+    wiring,
+    book,
+    paid,
+    root_output,
+    payouts,
+    lower,
+    False,
+    tx,
+  )
   and {
-    vault_outputs(tx, wiring) == when root_output is {
-      None -> [state_output]
-      Some(root_output) -> [state_output, root_output]
-    },
-    paid_ok,
-    when paid is {
-      None -> and {
-          new == book,
-          mints(tx, wiring.own) == fill_mints(
-            wiring.own,
-            minted,
-            list.length(orders),
-            None,
-          ),
-        }
-      Some(_) -> True
-    },
+    vault_outputs(tx, wiring) == with_root(state_output, root_output),
+    new == final,
+    mints(tx, wiring.own) == fill_mints(
+      wiring.own,
+      minted,
+      list.length(orders),
+      burned,
+    ),
     // Bounds how far back the operator can set `lower`, which would
     // make queue heads look too young to pay.
     upper - lower <= params.max_validity_width,
@@ -416,7 +380,134 @@ pub fn fill(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     // Senior deposits lower junior's share; checking the final state
     // covers every order.
     minted.1st == 0 || junior_floor_holds(params, new),
-    authorization.is_authorized(operator, tx.extra_signatories, tx.withdrawals),
+    authorization.is_authorized(
+      operator_of(params, tx),
+      tx.extra_signatories,
+      tx.withdrawals,
+    ),
+  }
+}
+
+/// Who may fill and deploy: Settings' operator, or the parameter.
+fn operator_of(params: VaultParams, tx: Transaction) -> Credential {
+  when params.settings is {
+    None -> params.operator
+    Some(nft) -> settings.read(tx, nft).operator
+  }
+}
+
+/// The state output followed by the root output, when there is one.
+fn with_root(state_output: Output, root_output: Option<Output>) -> List<Output> {
+  when root_output is {
+    None -> [state_output]
+    Some(root_output) -> [state_output, root_output]
+  }
+}
+
+/// Split queue inputs into the root and nodes being paid, and the
+/// outputs after the state into the root's continuation, one payout
+/// per node, and the rest. No queue inputs: nothing is paid.
+fn split_queue(
+  queue_inputs: List<Input>,
+  outputs: List<Output>,
+  wiring: Wiring,
+) -> (
+  Option<(QueueElement, List<QueueElement>)>,
+  Option<Output>,
+  List<Output>,
+  List<Output>,
+) {
+  when queue_inputs is {
+    [] -> (None, None, [], outputs)
+    _ -> {
+      let elements = list.map(
+        queue_inputs,
+        fn(input) { element_from_input(input, wiring) },
+      )
+      expect ([root], nodes) = list.partition(elements, is_root)
+      expect [] != nodes
+      expect [root_output, ..later] = outputs
+      let count = list.length(nodes)
+      (
+        Some((root, nodes)),
+        Some(root_output),
+        list.take(later, count),
+        list.drop(later, count),
+      )
+    }
+  }
+}
+
+/// Pay the queue on `book` exactly as Settle would, up to `fill_batch`
+/// entries of one tranche; fewer only when the next entry is not
+/// payable, proven from reference inputs. Nothing paid: nothing may be
+/// payable. Returns the book after paying and the burns.
+///
+/// `stalled_ok`: an entry the reserve cannot cover counts as not
+/// payable (Recall, when the protocol is short of liquidity). Fill and
+/// Deploy pass False, so such an entry blocks them and a Recall can
+/// land.
+fn pay_queue(
+  params: VaultParams,
+  wiring: Wiring,
+  book: VaultState,
+  paid: Option<(QueueElement, List<QueueElement>)>,
+  root_output: Option<Output>,
+  payouts: List<Output>,
+  lower: Int,
+  stalled_ok: Bool,
+  tx: Transaction,
+) -> (VaultState, Assets) {
+  when paid is {
+    None -> {
+      expect nothing_payable(params, wiring, book, lower, stalled_ok, tx)
+      (book, assets.zero)
+    }
+    Some((root, nodes)) -> {
+      expect QueueRoot { tranche, next: first, .. } = root
+      expect Some(root_output) = root_output
+      let (in_order, rest_link) = walk(first, nodes)
+      let (shares, value) = tranche_book(book, tranche)
+      let notice_applies = tranche == Junior && !book.wound_down
+      let (shares, value, burned) = pay_in_order(
+        params,
+        tranche,
+        in_order,
+        payouts,
+        shares,
+        value,
+        0,
+        notice_applies,
+        lower,
+      )
+      let final = with_tranche(book, tranche, shares, value)
+      expect and {
+          when tranche is {
+            Senior -> True
+            Junior -> senior_queue_is_empty(tx, wiring)
+          },
+          continues(root, root_output, rest_link, wiring),
+          list.length(in_order) == params.fill_batch || !payable_at(
+            params,
+            wiring,
+            tranche,
+            rest_link,
+            final,
+            lower,
+            stalled_ok,
+            tx,
+          ),
+          !notice_applies || junior_floor_holds(params, final),
+        }
+      let burns = list.foldl(
+        in_order,
+        assets.from_asset(wiring.own, share_token_name(tranche), -burned),
+        fn(pair, acc) {
+          assets.add(acc, wiring.own, queue_node_name(pair.1st), -1)
+        },
+      )
+      (final, burns)
+    }
   }
 }
 
@@ -465,26 +556,17 @@ fn fill_in_order(
 }
 
 /// Exactly what Fill mints under the `vault` policy: the shares, the
-/// burned order tokens and, when paying, what Settle would burn.
+/// burned order tokens and what paying the queue burns.
 fn fill_mints(
   own: PolicyId,
   minted: (Int, Int),
   orders: Int,
-  paid: Option<(Tranche, List<(ByteArray, QueueEntry)>, Int)>,
+  burned: Assets,
 ) -> Pairs<ByteArray, Int> {
-  let base = assets.zero
+  let all = burned
     |> assets.add(own, senior_token_name, minted.1st)
     |> assets.add(own, junior_token_name, minted.2nd)
     |> assets.add(own, order_token_name, -orders)
-  let all = when paid is {
-    None -> base
-    Some((tranche, entries, burned)) ->
-      list.foldl(
-        entries,
-        assets.add(base, own, share_token_name(tranche), -burned),
-        fn(pair, acc) { assets.add(acc, own, queue_node_name(pair.1st), -1) },
-      )
-  }
   assets.tokens(all, own) |> dict.to_pairs
 }
 
@@ -496,11 +578,12 @@ fn nothing_payable(
   wiring: Wiring,
   book: VaultState,
   lower: Int,
+  stalled_ok: Bool,
   tx: Transaction,
 ) -> Bool {
   let senior = referenced_root(tx, wiring, Senior)
   if senior != queue_end {
-    !payable_at(params, wiring, Senior, senior, book, lower, tx)
+    !payable_at(params, wiring, Senior, senior, book, lower, stalled_ok, tx)
   } else {
     !payable_at(
       params,
@@ -509,6 +592,7 @@ fn nothing_payable(
       referenced_root(tx, wiring, Junior),
       book,
       lower,
+      stalled_ok,
       tx,
     )
   }
@@ -524,6 +608,7 @@ fn payable_at(
   link: QueueLink,
   book: VaultState,
   lower: Int,
+  stalled_ok: Bool,
   tx: Transaction,
 ) -> Bool {
   if link == queue_end {
@@ -542,21 +627,24 @@ fn payable_at(
     expect QueueNode { key, entry, .. } = element_from_input(input, wiring)
     expect position(key, entry) == link
     let (shares, value) = tranche_book(book, tranche)
+    let amount = payout_for(entry.shares, shares, value)
     let after = with_tranche(
       book,
       tranche,
       shares - entry.shares,
-      value - payout_for(entry.shares, shares, value),
+      value - amount,
     )
     and {
       lower >= entry.inserted_at + params.admit_delay,
       when tranche is {
         Senior -> True
-        Junior -> and {
+        // Waived after wind-down, as in Settle.
+        Junior -> book.wound_down || and {
             lower >= entry.inserted_at + params.junior_notice,
             junior_floor_holds(params, after),
           }
       },
+      !stalled_ok || amount <= reserve(book),
     }
   }
 }
@@ -833,24 +921,324 @@ pub fn harvest(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     tx.withdrawals,
     Script(wiring.stake_script),
   )
-  let senior_gain = new.senior_value - old.senior_value
-  let junior_gain = new.junior_value - old.junior_value
   and {
     params.asset == lovelace,
     rewards > 0,
-    pairs.has_key(tx.withdrawals, Script(params.yield_script)),
-    new == VaultState {
-      ..old,
-      senior_value: new.senior_value,
-      junior_value: new.junior_value,
-    },
-    senior_gain >= 0,
-    junior_gain >= 0,
-    senior_gain + junior_gain == rewards,
-    old.senior_shares + old.junior_shares > 0,
-    old.senior_shares > 0 || senior_gain == 0,
-    old.junior_shares > 0 || junior_gain == 0,
+    new == book_yield(params, old, rewards, tx),
     mints(tx, wiring.own) == [],
+  }
+}
+
+/// `book` with yield `y` added, split by the yield script. The script
+/// must run with a `YieldSplit` naming this book and `y`; this checks
+/// what every split must respect: neither part is negative, and a
+/// tranche with no shares gets nothing.
+fn book_yield(
+  params: VaultParams,
+  book: VaultState,
+  y: Int,
+  tx: Transaction,
+) -> VaultState {
+  // A redeemer exists only for a script that runs (the ledger rejects
+  // extra redeemers), so the split was checked.
+  expect Some(data) = pairs.get_first(
+    tx.redeemers,
+    Withdraw(Script(params.yield_script)),
+  )
+  expect split: YieldSplit = data
+  let senior = split.senior_part
+  expect and {
+      split == YieldSplit {
+        senior_shares: book.senior_shares,
+        senior_value: book.senior_value,
+        junior_shares: book.junior_shares,
+        junior_value: book.junior_value,
+        amount: y,
+        senior_part: senior,
+      },
+      senior >= 0,
+      senior <= y,
+      book.senior_shares + book.junior_shares > 0,
+      book.senior_shares > 0 || senior == 0,
+      book.junior_shares > 0 || senior == y,
+    }
+  VaultState {
+    ..book,
+    senior_value: book.senior_value + senior,
+    junior_value: book.junior_value + y - senior,
+  }
+}
+
+// ## Deploy
+
+/// Move `amount` of reserve into `adapter`'s protocol for receipts.
+/// Operator only. Only while deposits are open and nothing in the
+/// queue is payable or waiting on a Recall, proven from reference
+/// inputs: so the operator cannot repeat Deploy to keep exits out.
+/// The adapter must run with `Supply`, checking the receipts are fair.
+///
+/// Within the adapter's effective cap (the parameter's, lowered by
+/// Settings when the vault has one), `max_deployed_entries`, and the
+/// reserve floor afterwards. Only `deployed` changes. A new position
+/// is appended to `deployed`.
+pub fn deploy(
+  params: VaultParams,
+  wiring: Wiring,
+  adapter: ScriptHash,
+  tx: Transaction,
+) -> Bool {
+  expect [input] = vault_inputs(tx, wiring)
+  expect [output] = vault_outputs(tx, wiring)
+  let old = state_from_input(input, wiring)
+  let new = state_from_output(output, params, wiring)
+  expect Some((lower, upper)) = finite_bounds(tx.validity_range)
+  expect Supply { amount, receipts } = adapter_action(wiring, adapter, tx)
+  let position = when pairs.get_first(old.deployed, adapter) is {
+    None -> Position { principal: 0, receipts: 0 }
+    Some(p) -> p
+  }
+  let grown = Position {
+    principal: position.principal + amount,
+    receipts: position.receipts + receipts,
+  }
+  let deployed = if position.receipts == 0 {
+    list.concat(old.deployed, [Pair(adapter, grown)])
+  } else {
+    with_position(old.deployed, adapter, grown)
+  }
+  and {
+    amount > 0,
+    receipts > 0,
+    new == VaultState { ..old, deployed },
+    grown.principal <= cap_of(params, adapter, tx),
+    list.length(deployed) <= params.max_deployed_entries,
+    reserve_floor_holds(params, new),
+    deposits_open(params, old, tx),
+    nothing_payable(params, wiring, new, lower, False, tx),
+    upper - lower <= params.max_validity_width,
+    mints(tx, wiring.own) == [],
+    authorization.is_authorized(
+      operator_of(params, tx),
+      tx.extra_signatories,
+      tx.withdrawals,
+    ),
+  }
+}
+
+/// The adapter's effective cap. Fails for an adapter not in the
+/// parameters or, with Settings, not enabled there.
+fn cap_of(params: VaultParams, adapter: ScriptHash, tx: Transaction) -> Int {
+  expect Some(entry) = list.find(
+    params.adapters,
+    fn(e) { e.adapter_hash == adapter },
+  )
+  when params.settings is {
+    None -> entry.cap
+    Some(nft) -> {
+      expect Some(limit) = list.find(
+        settings.read(tx, nft).adapters,
+        fn(l) { l.adapter_hash == adapter },
+      )
+      if limit.cap < entry.cap {
+        limit.cap
+      } else {
+        entry.cap
+      }
+    }
+  }
+}
+
+/// `reserve * 10_000 >= min_reserve_bps * total`, exactly.
+fn reserve_floor_holds(params: VaultParams, state: VaultState) -> Bool {
+  let total = state.senior_value + state.junior_value
+  reserve(state) * bps_denominator >= params.min_reserve_bps * total
+}
+
+/// The action `adapter` runs with, which must name this vault.
+fn adapter_action(
+  wiring: Wiring,
+  adapter: ScriptHash,
+  tx: Transaction,
+) -> AdapterAction {
+  expect Some(data) = pairs.get_first(tx.redeemers, Withdraw(Script(adapter)))
+  expect AdapterCall { vault, action }: AdapterCall = data
+  expect vault == wiring.own
+  action
+}
+
+fn with_position(
+  deployed: Pairs<ScriptHash, Position>,
+  adapter: ScriptHash,
+  position: Position,
+) -> Pairs<ScriptHash, Position> {
+  list.map(
+    deployed,
+    fn(Pair(hash, p)) {
+      if hash == adapter {
+        Pair(hash, position)
+      } else {
+        Pair(hash, p)
+      }
+    },
+  )
+}
+
+// ## Recall
+
+/// Redeem receipts at `adapter` back into the reserve, book the gain or
+/// loss, then pay the queue as Fill does. Anyone. The adapter must run
+/// with `Redeem`, checking the amount returned is fair.
+///
+/// Allowed after wind-down, or when the reserve is below its floor, or
+/// when the queue's head needs more than the reserve holds. Reads no
+/// Settings, so it works while paused, after Settings `Close`, and for
+/// an adapter the admin has disabled.
+///
+/// Redeeming `r` of `R` receipts retires `floor(principal * r / R)` of
+/// principal, all of it when `r = R`. The amount returned less that is
+/// the gain, split by the yield script, or the loss, charged to junior
+/// first. Paying is mandatory, so repeating Recall moves exits forward.
+/// A head the reserve still cannot cover counts as not payable: the
+/// vault is stalled until the protocol has liquidity.
+///
+/// Outputs, in order: the state, the paid tranche's root (when paying),
+/// one payout per paid entry.
+pub fn recall(
+  params: VaultParams,
+  wiring: Wiring,
+  adapter: ScriptHash,
+  tx: Transaction,
+) -> Bool {
+  let (state_inputs, queue_inputs) = list.partition(
+    vault_inputs(tx, wiring),
+    is_state_input(_, wiring),
+  )
+  expect [state_input] = state_inputs
+  let old = state_from_input(state_input, wiring)
+  expect Some((lower, upper)) = finite_bounds(tx.validity_range)
+  expect [state_output, ..rest] = tx.outputs
+  let new = state_from_output(state_output, params, wiring)
+  expect Some(position) = pairs.get_first(old.deployed, adapter)
+  expect Redeem { receipts, amount } = adapter_action(wiring, adapter, tx)
+  expect receipts > 0 && receipts <= position.receipts && amount >= 0
+  let retired = if receipts == position.receipts {
+    position.principal
+  } else {
+    position.principal * receipts / position.receipts
+  }
+  let deployed = if receipts == position.receipts {
+    pairs.delete_first(old.deployed, adapter)
+  } else {
+    with_position(
+      old.deployed,
+      adapter,
+      Position {
+        principal: position.principal - retired,
+        receipts: position.receipts - receipts,
+      },
+    )
+  }
+  let moved = VaultState { ..old, deployed }
+  let booked = if amount > retired {
+    book_yield(params, moved, amount - retired, tx)
+  } else {
+    book_loss(moved, retired - amount)
+  }
+  let (paid, root_output, payouts, _) = split_queue(queue_inputs, rest, wiring)
+  let (final, burned) = pay_queue(
+    params,
+    wiring,
+    booked,
+    paid,
+    root_output,
+    payouts,
+    lower,
+    True,
+    tx,
+  )
+  and {
+    old.wound_down || !reserve_floor_holds(params, old) || head_is_short(
+      wiring,
+      old,
+      tx,
+    ),
+    // Each Recall must make progress, or one redeeming a single receipt
+    // every block could hold the state UTxO and keep exits out: close
+    // the position, pay an exit, or restore a broken reserve floor.
+    receipts == position.receipts || paid != None || !reserve_floor_holds(
+      params,
+      old,
+    ) && reserve_floor_holds(params, final),
+    new == final,
+    vault_outputs(tx, wiring) == with_root(state_output, root_output),
+    mints(tx, wiring.own) == (
+      assets.tokens(burned, wiring.own) |> dict.to_pairs
+    ),
+    upper - lower <= params.max_validity_width,
+  }
+}
+
+/// Charge `loss` to junior first, then senior.
+fn book_loss(book: VaultState, loss: Int) -> VaultState {
+  let junior = if loss < book.junior_value {
+    loss
+  } else {
+    book.junior_value
+  }
+  VaultState {
+    ..book,
+    junior_value: book.junior_value - junior,
+    senior_value: book.senior_value - ( loss - junior ),
+  }
+}
+
+/// True when the queue's head (senior's, or junior's when the senior
+/// queue is empty) needs more than the reserve holds. Roots and the
+/// head node are read from inputs or reference inputs.
+fn head_is_short(wiring: Wiring, book: VaultState, tx: Transaction) -> Bool {
+  let senior = root_link(tx, wiring, Senior)
+  let (tranche, link) = if senior != queue_end {
+    (Senior, senior)
+  } else {
+    (Junior, root_link(tx, wiring, Junior))
+  }
+  if link == queue_end {
+    False
+  } else {
+    expect Some(element) = find_element(tx, wiring, queue_node_name(link.key))
+    expect QueueNode { key, entry, .. } = element
+    expect position(key, entry) == link
+    let (shares, value) = tranche_book(book, tranche)
+    payout_for(entry.shares, shares, value) > reserve(book)
+  }
+}
+
+/// The first link of `tranche`'s root, from an input or reference input.
+fn root_link(tx: Transaction, wiring: Wiring, tranche: Tranche) -> QueueLink {
+  expect Some(QueueRoot { tranche: t, next, .. }) = find_element(
+    tx,
+    wiring,
+    queue_root_name(tranche),
+  )
+  expect t == tranche
+  next
+}
+
+/// The queue element holding `token`, among inputs then reference
+/// inputs.
+fn find_element(
+  tx: Transaction,
+  wiring: Wiring,
+  token: ByteArray,
+) -> Option<QueueElement> {
+  let holds = fn(i: Input) {
+    assets.quantity_of(i.output.value, wiring.own, token) == 1
+  }
+  when list.find(tx.inputs, holds) is {
+    Some(input) -> Some(element_from_input(input, wiring))
+    None ->
+      list.find(tx.reference_inputs, holds)
+        |> option.map(element_from_input(_, wiring))
   }
 }
 
@@ -1193,24 +1581,41 @@ pub fn reserve(state: VaultState) -> Int {
   let deployed = list.foldl(
     state.deployed,
     0,
-    fn(Pair(_, amount), sum) { sum + amount },
+    fn(Pair(_, position), sum) { sum + position.principal },
   )
   state.senior_value + state.junior_value - deployed
 }
 
-/// The exact value of a state UTxO.
+/// The exact value of a state UTxO: the sponsor's lovelace, the
+/// reserve, the state NFT and each position's receipts.
 pub fn state_value(
   params: VaultParams,
   wiring: Wiring,
   state: VaultState,
 ) -> Assets {
-  assets.from_lovelace(state.min_utxo)
+  let base = assets.from_lovelace(state.min_utxo)
     |> assets.add(
         params.asset.policy_id,
         params.asset.asset_name,
         reserve(state),
       )
     |> assets.add(wiring.state_policy, state_token_name, 1)
+  list.foldl(
+    state.deployed,
+    base,
+    fn(Pair(adapter, position), value) {
+      expect Some(entry) = list.find(
+        params.adapters,
+        fn(e) { e.adapter_hash == adapter },
+      )
+      assets.add(
+        value,
+        entry.receipt.policy_id,
+        entry.receipt.asset_name,
+        position.receipts,
+      )
+    },
+  )
 }
 
 fn tranche_book(state: VaultState, tranche: Tranche) -> (Int, Int) {
@@ -1414,7 +1819,10 @@ fn book_is_sane(state: VaultState) -> Bool {
     state.senior_value >= 0,
     state.junior_value >= 0,
     state.min_utxo >= 0,
-    list.all(state.deployed, fn(Pair(_, amount)) { amount > 0 }),
+    list.all(
+      state.deployed,
+      fn(Pair(_, p)) { p.principal > 0 && p.receipts > 0 },
+    ),
     reserve(state) >= 0,
   }
 }

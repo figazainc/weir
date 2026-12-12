@@ -85,3 +85,26 @@ validator lifecycle_logic(
     fail
   }
 }
+
+validator capital_logic(
+  params: VaultParams,
+  state_policy: PolicyId,
+  stake_script: ScriptHash,
+) {
+  withdraw(call: LogicCall, _account: Credential, tx: Transaction) {
+    vault_logic.validate_capital(
+      params,
+      Wiring { own: call.vault, state_policy, stake_script },
+      call.action,
+      tx,
+    )
+  }
+
+  publish(_redeemer: Data, certificate: Certificate, _tx: Transaction) {
+    withdraw_zero.accept_registration(certificate)
+  }
+
+  else(_) {
+    fail
+  }
+}

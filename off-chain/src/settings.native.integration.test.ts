@@ -35,7 +35,7 @@ import {
   type VaultSettings,
 } from "./settings.js";
 
-// Open question 7 (spec/vault.md): a 2-of-3 native-script admin
+// A 2-of-3 native-script admin
 // registers its stake credential and approves Settings changes through
 // the library's `is_authorized` (a withdraw-0 of the native script).
 // One signature is not enough. Runs only with INDEXER_URL set.

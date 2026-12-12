@@ -78,18 +78,20 @@ deterministic withdrawal queue. Its specification is
 [`spec/vault.md`](spec/vault.md); read it before changing a validator or
 transaction. The generated gift-card example has been removed.
 
-Seven scripts, applied in this order (spec *Script wiring*):
+Eight scripts, applied in this order (spec *Script wiring*):
 `vault_state(seed)` mints the state NFT; `vault_stake` is the vault
 address's stake credential; `pro_rata_yield` splits booked yield;
-`queue_logic`, `order_logic` and `lifecycle_logic` check the
-transitions (`on-chain/lib/weir/vault_logic.ak`), split so each fits
-a transaction; `vault` holds the spend address and the token policy
+`queue_logic`, `order_logic`, `lifecycle_logic` and `capital_logic`
+check the transitions (`on-chain/lib/weir/vault_logic.ak`), split so
+each fits a transaction; `vault` holds the spend address and the token policy
 and requires the action's logic script to run. Scripts are used from
 reference UTxOs. Off-chain,
 `off-chain/src/vault.ts` derives them from the blueprint and builds
 register, Create, PlaceOrder, Fill, Cancel, Request, Admit,
-Settle, Harvest, WindDown, Release and Close. Deposits are orders the
-operator fills; every Fill must also pay the queue.
+Settle, Harvest, WindDown, Release, Close, Deploy and Recall. Deposits
+are orders the operator fills; every Fill and Recall must also pay the
+queue. `fake_lending` (on-chain and `off-chain/src/fake_lending.ts`)
+is a test-only lending protocol; never allow-list it on mainnet.
 
 The vault's admin controls (`VaultSettings`) live in a Settings instance
 from the [contracts-library](https://github.com/input-output-hk/contracts-library)

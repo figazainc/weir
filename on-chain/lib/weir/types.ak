@@ -94,8 +94,12 @@ pub type VaultParams {
   /// Who may fill deposit orders. Settings' `operator` replaces it when
   /// the vault has Settings.
   operator: Credential,
-  /// Queue entries a Fill must pay, when that many are payable.
+  /// Queue entries a Fill or Recall must pay, when that many are
+  /// payable.
   fill_batch: Int,
+  /// Most entries `deployed` may hold, so the state datum's size is
+  /// bounded (spec *State UTxO headroom*).
+  max_deployed_entries: Int,
 }
 
 /// True when every parameter is in range. Checked by the Create
@@ -109,20 +113,30 @@ pub fn params_are_valid(params: VaultParams) -> Bool {
     params.admit_delay >= 0,
     params.max_validity_width > 0,
     params.fill_batch > 0,
+    params.max_deployed_entries >= 0,
     is_hash28_credential(params.operator),
-    adapters_are_valid(params.adapters),
+    adapters_are_valid(params.asset, params.adapters),
   }
 }
 
-/// Each adapter appears once, with a positive cap.
-fn adapters_are_valid(adapters: List<AdapterEntry>) -> Bool {
+/// Each adapter appears once, with a positive cap and its own receipt
+/// token: a native token, not the vault asset, so the state UTxO's
+/// exact value tells every position apart.
+fn adapters_are_valid(asset: VaultAsset, adapters: List<AdapterEntry>) -> Bool {
   when adapters is {
     [] -> True
     [entry, ..rest] -> and {
         entry.cap > 0,
         bytearray.length(entry.adapter_hash) == 28,
-        !list.any(rest, fn(other) { other.adapter_hash == entry.adapter_hash }),
-        adapters_are_valid(rest),
+        bytearray.length(entry.receipt.policy_id) == 28,
+        entry.receipt != asset,
+        !list.any(
+          rest,
+          fn(other) {
+            other.adapter_hash == entry.adapter_hash || other.receipt == entry.receipt
+          },
+        ),
+        adapters_are_valid(asset, rest),
       }
   }
 }
@@ -283,8 +297,8 @@ pub type VaultState {
   junior_shares: Int,
   senior_value: Int,
   junior_value: Int,
-  /// Principal at each adapter. Empty until deployments exist.
-  deployed: Pairs<ScriptHash, Int>,
+  /// The position at each adapter, by adapter hash.
+  deployed: Pairs<ScriptHash, Position>,
   /// Receives the sponsor lock and `min_utxo` at the end of wind-down.
   sponsor: Address,
   /// Junior shares booked to the sponsor but not minted until release.
@@ -326,6 +340,12 @@ pub type VaultAction {
   PlaceOrder
   /// Returns an unfilled order to its owner, who must authorize it.
   Cancel
+  /// The operator moves reserve into `adapter`'s protocol. Only while
+  /// no queue entry is payable.
+  Deploy { adapter: ScriptHash }
+  /// Anyone moves funds back from `adapter`'s protocol, booking the
+  /// gain or loss, and pays the queue as Fill does.
+  Recall { adapter: ScriptHash }
 }
 
 /// Redeemer of a logic script. `vault` checks it carries its own hash
@@ -352,12 +372,48 @@ pub type DepositOrder {
 
 /// One lending adapter a vault may use. Fixed in `VaultParams`.
 pub type AdapterEntry {
-  /// The adapter's withdraw-0 script.
+  /// The adapter's withdraw-0 script. It knows its protocol, including
+  /// the NFT that authenticates the protocol's state.
   adapter_hash: ScriptHash,
-  /// Policy of the NFT that authenticates the protocol's state UTxO.
-  state_nft_policy: PolicyId,
+  /// The protocol's receipt token. The vault holds its position as
+  /// these tokens, in the state UTxO.
+  receipt: VaultAsset,
   /// Most principal the vault may hold at this adapter.
   cap: Int,
+}
+
+/// The vault's position at one adapter: principal at cost (losses
+/// count when realised, at Recall) and the receipt tokens held.
+pub type Position {
+  principal: Int,
+  receipts: Int,
+}
+
+/// The redeemer the vault requires of an adapter, binding it to this
+/// vault and the amounts the vault's state change shows. The adapter
+/// checks the conversion is fair at the protocol's authenticated rate.
+pub type AdapterCall {
+  vault: ScriptHash,
+  action: AdapterAction,
+}
+
+pub type AdapterAction {
+  /// `amount` of the vault asset in, at least fair value in receipts.
+  Supply { amount: Int, receipts: Int }
+  /// `receipts` out, at least their fair value in the vault asset.
+  Redeem { receipts: Int, amount: Int }
+}
+
+/// The redeemer the vault requires of the yield script: the book
+/// before booking, the amount booked and senior's part of it. The
+/// yield script checks the split; the vault checks the rest.
+pub type YieldSplit {
+  senior_shares: Int,
+  senior_value: Int,
+  junior_shares: Int,
+  junior_value: Int,
+  amount: Int,
+  senior_part: Int,
 }
 
 /// An adapter the admin has enabled, with the admin's cap. It is
@@ -399,7 +455,10 @@ fn valid_params() -> VaultParams {
     adapters: [
       AdapterEntry {
         adapter_hash: #"11111111111111111111111111111111111111111111111111111111",
-        state_nft_policy: #"22222222222222222222222222222222222222222222222222222222",
+        receipt: VaultAsset(
+          #"22222222222222222222222222222222222222222222222222222222",
+          "receipt",
+        ),
         cap: 1_000_000_000,
       },
     ],
@@ -412,6 +471,7 @@ fn valid_params() -> VaultParams {
       #"44444444444444444444444444444444444444444444444444444444",
     ),
     fill_batch: 3,
+    max_deployed_entries: 2,
   }
 }
 
@@ -574,6 +634,8 @@ test vault_action_cbor_matches_off_chain() {
     encode(Harvest) == #"d9050180",
     encode(PlaceOrder) == #"d9050280",
     encode(Cancel) == #"d9050380",
+    encode(Deploy { adapter: #"aa" }) == #"d905049f41aaff",
+    encode(Recall { adapter: #"aa" }) == #"d905059f41aaff",
   }
 }
 
@@ -581,7 +643,7 @@ test vault_action_cbor_matches_off_chain() {
 /// bytes (`off-chain/src/vault.test.ts`). Catches field-order drift.
 test vault_params_cbor_matches_off_chain() {
   let p: Data = valid_params()
-  cbor.serialise(p) == #"d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff03ff"
+  cbor.serialise(p) == #"d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111d8799f581c222222222222222222222222222222222222222222222222222222224772656365697074ff1a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff0302ff"
 }
 
 /// Shared fixture: off-chain `queueNodeKey` and `queueRootName` must
@@ -664,4 +726,29 @@ test queue_node_names_are_32_bytes() {
     output_index: 0,
   }
   bytearray.length(queue_node_name(queue_node_key(tail))) == 32
+}
+
+test params_reject_a_shared_receipt() fail {
+  let p = valid_params()
+  expect [entry] = p.adapters
+  params_are_valid(
+    VaultParams {
+      ..p,
+      adapters: [
+        entry,
+        AdapterEntry {
+          ..entry,
+          adapter_hash: #"33333333333333333333333333333333333333333333333333333333",
+        },
+      ],
+    },
+  )
+}
+
+test params_reject_the_vault_asset_as_receipt() fail {
+  let p = valid_params()
+  expect [entry] = p.adapters
+  params_are_valid(
+    VaultParams { ..p, adapters: [AdapterEntry { ..entry, receipt: p.asset }] },
+  )
 }

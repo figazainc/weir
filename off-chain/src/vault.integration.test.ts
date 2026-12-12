@@ -17,8 +17,16 @@ import { bundledBlueprint } from "./blueprint.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { chainTime } from "./settings.js";
 import {
+  adjustPool,
+  fakeAdapter,
+  fakeLending,
+  launchPool,
+} from "./fake_lending.js";
+import {
   admitNodes,
   closeVault,
+  deployToAdapter,
+  recallFromAdapter,
   cancelOrder,
   createVault,
   fillOrders,
@@ -42,6 +50,7 @@ import {
   vaultScripts,
   windDownVault,
   alreadyRegistered,
+  registerVaultSkipping,
   stakeRewardAddress,
   yieldScriptHash,
 } from "./vault.js";
@@ -111,6 +120,8 @@ async function useReferences(
   }
   return withReferences(scripts, refs);
 }
+
+const register = registerVaultSkipping;
 
 /** Place an order and fill it as the operator (the same wallet). */
 async function deposit(
@@ -204,13 +215,13 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         admitDelay: 0n,
         operator: keyOf(depositor.address),
         fillBatch: 3n,
+        maxDeployedEntries: 1n,
       },
       stakePool: DEVNET_POOL,
       juniorBonusBps: 2_000n,
     };
     config.params.yieldScript = yieldScriptHash(
       bundledBlueprint!,
-      config.seed,
       config.juniorBonusBps,
     );
     const asDepositor = { provider, wallet: depositor.wallet, network, ttlMs: TTL_MS };
@@ -220,7 +231,7 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     );
     const asSponsor = { provider, wallet: sponsor.wallet, network, ttlMs: TTL_MS };
 
-    await submit((await registerVault(asDepositor, scripts))!, provider);
+    await register(asDepositor, scripts);
 
     await submit(
       await createVault({
@@ -404,13 +415,13 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         admitDelay: 0n,
         operator: keyOf(depositor.address),
         fillBatch: 3n,
+        maxDeployedEntries: 1n,
       },
       stakePool: DEVNET_POOL,
       juniorBonusBps: 2_000n,
     };
     config.params.yieldScript = yieldScriptHash(
       bundledBlueprint!,
-      config.seed,
       config.juniorBonusBps,
     );
     const asDepositor = { provider, wallet: depositor.wallet, network, ttlMs: TTL_MS };
@@ -442,13 +453,14 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         (error: unknown) => alreadyRegistered(error),
       );
     };
-    expect(await rejected((await registerVault(asDepositor, scripts))!)).toEqual(
-      [scripts.vaultHash],
-    );
-    await submit(
-      (await registerVault(asDepositor, scripts, [scripts.vaultHash]))!,
-      provider,
-    );
+    // The yield script depends only on `junior_bonus_bps`, so an earlier
+    // test may have registered it too.
+    expect(
+      (await rejected((await registerVault(asDepositor, scripts))!)).filter(
+        (h) => h !== config.params.yieldScript,
+      ),
+    ).toEqual([scripts.vaultHash]);
+    await register(asDepositor, scripts, [], [scripts.vaultHash]);
     const create = (stakeRegistered: boolean) =>
       createVault({
         ...asSponsor,
@@ -534,5 +546,191 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     expect((await lovelaceAt(sponsor.address)) - sponsorBefore).toBe(
       vaultLovelace + stakeDeposit,
     );
+  }, 900_000);
+
+  it("deploys, books a loss to junior first, and recalls to pay an exit", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+    const sponsor = await fundedWallet(provider, ["10", "500"]);
+    const depositor = await fundedWallet(provider, ["10", "5000"]);
+    const network = await resolveNetwork(
+      {
+        network: "preview",
+        networkId: 0,
+        provider: { kind: "yaci", url: indexerUrl, adminUrl },
+        mnemonic: depositor.words,
+      },
+      provider,
+    );
+    const asDepositor = { provider, wallet: depositor.wallet, network, ttlMs: TTL_MS };
+    const asSponsor = { provider, wallet: sponsor.wallet, network, ttlMs: TTL_MS };
+    // The depositor also runs the fake pool (TEST ONLY).
+    const admin = keyOf(depositor.address).hash;
+    const fake = fakeLending(bundledBlueprint!, admin, 0);
+    await submit(
+      await launchPool({ ...asDepositor, fake, adminKeyHash: admin }),
+      provider,
+    );
+
+    const seed = (await provider.fetchAddressUTxOs(sponsor.address)).find(
+      (u) =>
+        u.output.amount.find((a) => a.unit === "lovelace")?.quantity ===
+        "500000000",
+    )!;
+    const config: VaultConfig = {
+      seed: { txHash: seed.input.txHash, outputIndex: seed.input.outputIndex },
+      params: {
+        asset: LOVELACE,
+        minJuniorBps: 2_000n,
+        minReserveBps: 3_000n,
+        yieldScript: yieldScriptHash(bundledBlueprint!, 2_000n),
+        adapters: [
+          { adapterHash: fake.adapterHash, receipt: fake.receipt, cap: 600n * ADA },
+        ],
+        settings: null,
+        maturity: BigInt(Date.now() + 86_400_000),
+        juniorNotice: 0n,
+        maxValidityWidth: 60_000n,
+        admitDelay: 0n,
+        operator: keyOf(depositor.address),
+        fillBatch: 3n,
+        maxDeployedEntries: 1n,
+      },
+      stakePool: DEVNET_POOL,
+      juniorBonusBps: 2_000n,
+    };
+    const scripts = await useReferences(
+      asDepositor,
+      vaultScripts(bundledBlueprint!, config, 0),
+    );
+    await register(asDepositor, scripts, [fake.adapterHash]);
+    await submit(
+      await createVault({
+        ...asSponsor,
+        scripts,
+        config,
+        sponsor: sponsor.address,
+        sponsorLock: 100n * ADA,
+      }),
+      provider,
+    );
+    const opts = { ...asDepositor, scripts, params: config.params };
+    await submit((await deposit(opts, "junior", 100n * ADA)).built, provider);
+    await submit((await deposit(opts, "senior", 800n * ADA)).built, provider);
+
+    // Reserve 1,000 -> 500; the 30% floor (300) holds.
+    const adapter = fakeAdapter(provider, fake);
+    const deployed = await deployToAdapter({ ...opts, adapter, amount: 500n * ADA });
+    expect(deployed.receipts).toBe(500n * ADA);
+    await submit(deployed.built, provider);
+    expect((await readVault(provider, scripts, 0))!.state.deployed).toEqual([
+      [fake.adapterHash, { principal: 500n * ADA, receipts: 500n * ADA }],
+    ]);
+
+    // A default at the pool: receipts are now worth 380.
+    await submit(
+      await adjustPool({
+        ...asDepositor,
+        fake,
+        adminKeyHash: admin,
+        claim: 380n * ADA,
+        liquid: 500n * ADA,
+      }),
+      provider,
+    );
+
+    // A 600 senior exit: more than the 500 reserve, so Recall may run.
+    const payee = await (await fundedWallet(provider, [])).wallet.getChangeAddress();
+    const requestSeed = (await provider.fetchAddressUTxOs(depositor.address))[0]!;
+    const { built: requested, entry } = await requestWithdrawal({
+      ...opts,
+      tranche: "senior",
+      shares: 600n * ADA,
+      owner: payee,
+      seed: requestSeed,
+    });
+    await submit(requested, provider);
+    await submit(
+      (await admitNodes({ ...asDepositor, scripts, tranche: "senior" })).built,
+      provider,
+    );
+    await waitUntil(provider, Number(entry.insertedAt) + 1_000);
+    // Deploy is refused while an exit is payable.
+    await expect(
+      deployToAdapter({ ...opts, adapter, amount: 1n * ADA }),
+    ).rejects.toThrow();
+
+    const recalled = await recallFromAdapter({
+      ...opts,
+      adapter,
+      juniorBonusBps: 2_000n,
+    });
+    expect(recalled.amount).toBe(380n * ADA);
+    expect(recalled.gain).toBe(-120n * ADA);
+    expect(recalled.paid.map((e) => e.shares)).toEqual([600n * ADA]);
+    await submit(recalled.built, provider);
+
+    // The 120 loss came out of junior (200 -> 80); senior paid 600 at par.
+    expect((await readVault(provider, scripts, 0))!.state).toMatchObject({
+      seniorShares: 200n * ADA,
+      seniorValue: 200n * ADA,
+      juniorShares: 200n * ADA,
+      juniorValue: 80n * ADA,
+      deployed: [],
+    });
+    const received = (await provider.fetchAddressUTxOs(payee))
+      .flatMap((u) => u.output.amount)
+      .filter((a) => a.unit === "lovelace")
+      .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
+    expect(received).toBe(600n * ADA + entry.minUtxo);
+
+    // The heaviest Recall: a gain through the yield script plus
+    // `fill_batch` (3) payouts. Reserve 280 -> 90 after deploying 190.
+    await submit(
+      (await deployToAdapter({ ...opts, adapter, amount: 190n * ADA })).built,
+      provider,
+    );
+    // The pool earns: 190 of receipts are now worth 250.
+    await submit(
+      await adjustPool({
+        ...asDepositor,
+        fake,
+        adminKeyHash: admin,
+        claim: 250n * ADA,
+        liquid: 250n * ADA,
+      }),
+      provider,
+    );
+    let last = 0n;
+    for (const shares of [100n, 50n, 40n]) {
+      const seed = (await provider.fetchAddressUTxOs(depositor.address))[0]!;
+      const made = await requestWithdrawal({
+        ...opts,
+        tranche: "senior",
+        shares: shares * ADA,
+        owner: payee,
+        seed,
+      });
+      await submit(made.built, provider);
+      last = made.entry.insertedAt;
+    }
+    await submit(
+      (await admitNodes({ ...asDepositor, scripts, tranche: "senior" })).built,
+      provider,
+    );
+    await waitUntil(provider, Number(last) + 1_000);
+    // The head (100) exceeds the 90 reserve, so Recall may run.
+    const heavy = await recallFromAdapter({
+      ...opts,
+      adapter,
+      juniorBonusBps: 2_000n,
+    });
+    expect(heavy.gain).toBe(60n * ADA);
+    expect(heavy.paid.map((e) => e.shares)).toEqual(
+      [100n, 50n, 40n].map((x) => x * ADA),
+    );
+    await submit(heavy.built, provider);
+    const after = (await readVault(provider, scripts, 0))!.state;
+    expect(after.deployed).toEqual([]);
+    expect(after.seniorShares).toBe(10n * ADA);
   }, 900_000);
 });

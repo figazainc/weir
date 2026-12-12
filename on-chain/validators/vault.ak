@@ -62,7 +62,7 @@ validator vault(
 const test_own = #"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 fn test_logic() -> LogicScripts {
-  LogicScripts { queue: #"e1", orders: #"e2", lifecycle: #"e3" }
+  LogicScripts { queue: #"e1", orders: #"e2", lifecycle: #"e3", capital: #"e4" }
 }
 
 fn spend_tx(withdrawals: Pairs<Credential, Int>) -> Transaction {
@@ -172,7 +172,12 @@ test withdraw_rejects_another_group_logic() fail {
   vault.withdraw(
     #"bb",
     #"cc",
-    LogicScripts { queue: #"e3", orders: #"e2", lifecycle: #"e1" },
+    LogicScripts {
+      queue: #"e3",
+      orders: #"e2",
+      lifecycle: #"e1",
+      capital: #"e4",
+    },
     types.Admit(types.Senior),
     Script(test_own),
     withdraw_tx(admit_call(test_own)),
