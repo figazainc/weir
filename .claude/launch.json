@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "weir-demo",
+      "runtimeExecutable": "just",
+      "runtimeArgs": ["-f", "off-chain/Justfile", "demo"],
+      "port": 8787
+    }
+  ]
+}

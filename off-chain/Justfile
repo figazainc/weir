@@ -50,5 +50,17 @@ pause: (cli "pause")
 # Unpause deposits: propose, wait out the delay, apply.
 unpause: (cli "unpause")
 
+# Generate a throwaway test wallet and save its mnemonic to .env.local
+# (gitignored). Refuses if a MNEMONIC is already configured. Prints the
+# address to fund, never the mnemonic. `just cli wallets` shows balances.
+wallet-new: (cli "wallet-new")
+
 clean:
     @rm -rf node_modules dist
+
+# The fund dashboard on http://localhost:8787 (DEMO_PORT to change it).
+# The browser wallet is the bank; this wallet (MNEMONIC) is the operator
+# and keeper. Needs the blueprint: just -f ../on-chain/Justfile build
+demo: _install
+    npm run --silent bundle-blueprint
+    npx tsx src/demo/server.ts

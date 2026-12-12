@@ -25,6 +25,7 @@ import {
 } from "./cli/context.js";
 import { inspectCommands } from "./cli/inspect.js";
 import { vaultCommands } from "./cli/vault.js";
+import { walletNew } from "./cli/wallet-new.js";
 
 /** Propose `deposits_paused = paused`, wait out the delay, apply. */
 const setPaused = (paused: boolean): Command => ({
@@ -88,6 +89,7 @@ Commands (default role in brackets):`);
     console.log(`  ${c.name} ${c.usage}`.trimEnd());
     console.log(`      ${c.summary} [${c.role}]`);
   }
+  console.log("  wallet-new\n      Generate a test wallet into .env.local as MNEMONIC (no chain needed).");
   if (!hasBundledBlueprint()) console.log("\nNo blueprint bundled: run `just build` first.");
 }
 
@@ -95,6 +97,10 @@ async function main(): Promise<number> {
   const [name, ...rest] = process.argv.slice(2);
   if (name === undefined || name === "help" || name === "--help") {
     help();
+    return 0;
+  }
+  if (name === "wallet-new") {
+    await walletNew();
     return 0;
   }
   const command = COMMANDS.find((c) => c.name === name);
