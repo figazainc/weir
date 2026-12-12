@@ -22,3 +22,4 @@ against: if the code and the spec disagree, one of them is wrong.
 ## Documents
 
 - [`vault.md`](vault.md): the weir vault (draft).
+- [`future-work.md`](future-work.md): changes considered for after v1.
