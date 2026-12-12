@@ -30,6 +30,7 @@ const SETTINGS: VaultSettings = {
   ],
   windDown: false,
   stakePool: "33".repeat(28),
+  operator: { kind: "key", hash: "44".repeat(28) },
 };
 
 const datumCbor = (current: VaultSettings, next: VaultSettings | null) =>
@@ -85,7 +86,8 @@ describe("Vault Settings off-chain", () => {
     expect(serializeData(storedSettingsData(value), "Mesh")).toBe(
       "d8799fd8799fd87a809fd8799f581c11111111111111111111111111111111111111111111111111111111" +
         "1a3b9aca00ffffd87980" +
-        "581c33333333333333333333333333333333333333333333333333333333ffff",
+        "581c33333333333333333333333333333333333333333333333333333333" +
+        "d8799f581c44444444444444444444444444444444444444444444444444444444ffffff",
     );
   });
 

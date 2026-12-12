@@ -11,7 +11,7 @@
 //// (request, settle, recall, harvest) must never call `read`: after a
 //// Settings `Close` the reference input can no longer be supplied.
 
-use cardano/address
+use cardano/address.{VerificationKey}
 use cardano/assets
 use cardano/transaction.{
   InlineDatum, Input, Output, OutputReference, Transaction, placeholder,
@@ -43,6 +43,7 @@ fn test_settings(deposits_paused: Bool) -> VaultSettings {
     deposits_paused,
     adapters: [],
     wind_down: False,
+    operator: VerificationKey(#"44"),
     stake_pool: #"22222222222222222222222222222222222222222222222222222222",
   }
 }

@@ -12,6 +12,7 @@ import {
   mConStr2,
   mConStr,
   mConStr3,
+  deserializeAddress,
   minCoin,
   mint,
   networkConfig,
@@ -34,6 +35,10 @@ import {
 import { blake2b, HexBlob } from "@meshsdk/core-cst";
 import {
   addressToData,
+  authorizationParts,
+  type Credential,
+  credentialToData,
+  type ScriptAuthorizer,
   outputRefToData,
   registerWithdrawalScript,
   slotStart,
@@ -46,6 +51,7 @@ import {
 } from "./blueprint.js";
 import {
   chainTime,
+  decodeSettings,
   findSettingsUtxo,
   type SettingsInput,
   type SettingsRef,
@@ -80,6 +86,10 @@ export type VaultParams = {
   /** Minimum age (ms) of a node before Settle may pay it. */
   admitDelay: bigint;
   maxValidityWidth: bigint;
+  /** Who may fill deposit orders; Settings' operator replaces it. */
+  operator: Credential;
+  /** Queue entries a Fill must pay, when that many are payable. */
+  fillBatch: bigint;
 };
 
 /** One lending adapter a vault may use. Mirrors on-chain `AdapterEntry`. */
@@ -196,6 +206,8 @@ export function vaultParamsData(p: VaultParams): Data {
     p.juniorNotice,
     p.admitDelay,
     p.maxValidityWidth,
+    credentialToData(p.operator),
+    p.fillBatch,
   ]);
 }
 
@@ -253,7 +265,7 @@ const trancheData = (t: Tranche): Data =>
 
 /** `VaultAction` redeemers of the `vault` withdraw handler. */
 export const createAction = (): Data => mConStr0([]);
-export const depositAction = (t: Tranche): Data => mConStr1([trancheData(t)]);
+export const fillAction = (): Data => mConStr1([]);
 export const requestAction = (t: Tranche, seed: OutRef): Data =>
   mConStr2([trancheData(t), outputRefToData(seed)]);
 export const admitAction = (t: Tranche): Data => mConStr3([trancheData(t)]);
@@ -262,6 +274,8 @@ export const windDownAction = (): Data => mConStr(5, []);
 export const releaseAction = (): Data => mConStr(6, []);
 export const closeAction = (): Data => mConStr(7, []);
 export const harvestAction = (): Data => mConStr(8, []);
+export const placeOrderAction = (): Data => mConStr(9, []);
+export const cancelAction = (): Data => mConStr(10, []);
 
 const VOID = mConStr0([]);
 
@@ -370,6 +384,23 @@ export function sharesForDeposit(
 }
 
 /** `senior_value + junior_value - sum(deployed)`. */
+function trancheBook(s: VaultState, t: Tranche): [bigint, bigint] {
+  return t === "senior"
+    ? [s.seniorShares, s.seniorValue]
+    : [s.juniorShares, s.juniorValue];
+}
+
+function withTranche(
+  s: VaultState,
+  t: Tranche,
+  shares: bigint,
+  value: bigint,
+): VaultState {
+  return t === "senior"
+    ? { ...s, seniorShares: shares, seniorValue: value }
+    : { ...s, juniorShares: shares, juniorValue: value };
+}
+
 export function reserveOf(s: VaultState): bigint {
   const deployed = s.deployed.reduce((sum, [, amount]) => sum + amount, 0n);
   return s.seniorValue + s.juniorValue - deployed;
@@ -593,77 +624,388 @@ export async function readVault(
 }
 
 /** Validity window of a deposit: from now, closing before `maturity`. */
-export const DEPOSIT_TTL_MS = 180_000;
+// ## Deposit orders
+
+export const ORDER_TOKEN = stringToHex("order");
+
+/** On-chain `DepositOrder`. `owner` is a bech32 address. */
+export type DepositOrder = {
+  owner: string;
+  tranche: Tranche;
+  /** The owner's lovelace in the order UTxO, returned with the shares. */
+  minUtxo: bigint;
+  /** Fill only before this (POSIX ms); from it on anyone may cancel. */
+  expiresAt: bigint;
+};
+
+/** One order UTxO, its datum and its amount of the vault asset. */
+export type OrderItem = { utxo: UTxO; order: DepositOrder; amount: bigint };
+
+export function depositOrderData(o: DepositOrder): Data {
+  return mConStr0([
+    addressToData(o.owner),
+    trancheData(o.tranche),
+    o.minUtxo,
+    o.expiresAt,
+  ]);
+}
+
+/** `minUtxo` lovelace plus `amount` of the vault asset. */
+function assetValue(
+  params: VaultParams,
+  minUtxo: bigint,
+  amount: bigint,
+): Record<string, bigint> {
+  return params.asset.policyId === ""
+    ? { lovelace: minUtxo + amount }
+    : {
+        lovelace: minUtxo,
+        [params.asset.policyId + params.asset.assetName]: amount,
+      };
+}
+
+function orderOutput(
+  scripts: VaultScripts,
+  params: VaultParams,
+  o: DepositOrder,
+  amount: bigint,
+) {
+  return output({
+    label: "order",
+    address: scripts.address,
+    value: {
+      ...assetValue(params, o.minUtxo, amount),
+      [scripts.vaultHash + ORDER_TOKEN]: 1n,
+    },
+    datum: { type: "inline", data: depositOrderData(o) },
+  });
+}
+
+/** Default order lifetime when no expiry is given. */
+export const ORDER_LIFETIME_MS = 7 * 24 * 3_600_000;
 
 /**
- * Build a deposit of `amount` into `tranche`. The minted shares go to
- * the wallet's change. Fails to build if the vault rejects it (e.g. the
- * junior floor, a pause, or maturity).
+ * Build a deposit order of `amount` into `tranche`: an order UTxO the
+ * operator fills (spec *PlaceOrder*). Touches no other vault UTxO.
+ * Shares go to `owner` (default: the wallet's change address).
  */
-export async function depositToVault(
+export async function placeOrder(
   input: SettingsInput & {
     scripts: VaultScripts;
     params: VaultParams;
     tranche: Tranche;
     amount: bigint;
-    settings?: SettingsRef;
+    owner?: string;
+    expiresAt?: bigint;
     now?: number;
   },
-): Promise<{ built: BuiltTx; shares: bigint }> {
+): Promise<{ built: BuiltTx; order: DepositOrder }> {
   const { scripts, params, tranche, amount } = input;
+  if (amount <= 0n) throw new Error("Order amount must be positive");
+  const owner = input.owner ?? (await input.wallet.getChangeAddress());
+  const now = input.now ?? (await chainTime(input.provider));
+  const expiresAt = input.expiresAt ?? BigInt(now + ORDER_LIFETIME_MS);
+  const draft = (minUtxo: bigint): DepositOrder => ({
+    owner,
+    tranche,
+    minUtxo,
+    expiresAt,
+  });
+  const minUtxo = await fixedPointMinUtxo(input.provider, (m) =>
+    orderOutput(scripts, params, draft(m), amount),
+  );
+  const order = draft(minUtxo);
+  const parts: PartEntry[] = [
+    mint.plutus({
+      script: scripts.vault,
+      redeemer: { data: VOID },
+      assets: { [ORDER_TOKEN]: 1n },
+    }),
+    vaultLogic(scripts, placeOrderAction()),
+    orderOutput(scripts, params, order, amount),
+  ];
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  return { built: await builder.build(parts, { payer: input.wallet }), order };
+}
+
+/** Every order UTxO at the vault address, in ledger input order. */
+export async function readOrders(
+  fetcher: IFetcher,
+  scripts: VaultScripts,
+  params: VaultParams,
+  networkId: number,
+): Promise<OrderItem[]> {
+  const unit = scripts.vaultHash + ORDER_TOKEN;
+  const items: OrderItem[] = [];
+  for (const utxo of await fetcher.fetchAddressUTxOs(scripts.address, unit)) {
+    if (utxo.output.plutusData === undefined) continue;
+    let order: DepositOrder;
+    try {
+      order = decodeDepositOrder(utxo.output.plutusData, networkId);
+    } catch {
+      continue;
+    }
+    const quantity = (u: string) =>
+      BigInt(utxo.output.amount.find((a) => a.unit === u)?.quantity ?? "0");
+    const amount =
+      params.asset.policyId === ""
+        ? quantity("lovelace") - order.minUtxo
+        : quantity(params.asset.policyId + params.asset.assetName);
+    items.push({ utxo, order, amount });
+  }
+  return sortByInput(items);
+}
+
+/** The ledger's input order: by transaction id, then output index. */
+function sortByInput(items: OrderItem[]): OrderItem[] {
+  return [...items].sort((a, b) =>
+    a.utxo.input.txHash === b.utxo.input.txHash
+      ? a.utxo.input.outputIndex - b.utxo.input.outputIndex
+      : a.utxo.input.txHash < b.utxo.input.txHash
+        ? -1
+        : 1,
+  );
+}
+
+/** Validity window of a Fill, capped at `max_validity_width`. */
+export const FILL_TTL_MS = 180_000;
+
+/**
+ * Build a Fill (spec *Fill*): the operator fills `orders` (default: all
+ * unexpired orders) into the state, then pays the queue as Settle
+ * would, up to `fill_batch` entries of one tranche, stopping early only
+ * at an entry that is not payable. The wallet must be the operator (or
+ * pass `authorizer` for a script operator).
+ */
+export async function fillOrders(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    params: VaultParams;
+    settings?: SettingsRef;
+    orders?: OrderItem[];
+    authorizer?: ScriptAuthorizer;
+    now?: number;
+  },
+): Promise<{
+  built: BuiltTx;
+  filled: { order: DepositOrder; shares: bigint }[];
+  paid: QueueEntry[];
+}> {
+  const { scripts, params } = input;
   const networkId = networkConfig(input.network).networkId;
   const current = await readVault(input.provider, scripts, networkId);
   if (current === undefined) throw new Error("Vault state UTxO not found");
-  const old = current.state;
-  const [shares, value] =
-    tranche === "senior"
-      ? [old.seniorShares, old.seniorValue]
-      : [old.juniorShares, old.juniorValue];
-  const minted = sharesForDeposit(amount, shares, value);
-  if (minted === null || minted <= 0n)
-    throw new Error("Deposit mints no shares");
-  const next: VaultState =
-    tranche === "senior"
-      ? { ...old, seniorShares: shares + minted, seniorValue: value + amount }
-      : { ...old, juniorShares: shares + minted, juniorValue: value + amount };
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const from = slotStart(
+    builder,
+    input.now ?? (await chainTime(input.provider)),
+  );
+  const width = Math.min(FILL_TTL_MS, Number(params.maxValidityWidth));
+  const until = Math.min(from + width, Number(params.maturity) - 1);
+  const orders = sortByInput(
+    (
+      input.orders ??
+      (await readOrders(input.provider, scripts, params, networkId))
+    ).filter((o) => Number(o.order.expiresAt) > until),
+  );
+  if (orders.length === 0) throw new Error("No unexpired orders to fill");
 
-  const from = input.now ?? (await chainTime(input.provider));
-  const until = Math.min(from + DEPOSIT_TTL_MS, Number(params.maturity) - 1);
+  // Fill each order at the book left by the ones before it.
+  let book = current.state;
+  const filled: { order: DepositOrder; shares: bigint }[] = [];
+  const minted: Record<Tranche, bigint> = { senior: 0n, junior: 0n };
+  for (const { order, amount } of orders) {
+    const [shares, value] = trancheBook(book, order.tranche);
+    const got = sharesForDeposit(amount, shares, value);
+    if (got === null || got <= 0n) throw new Error("An order mints no shares");
+    book = withTranche(book, order.tranche, shares + got, value + amount);
+    minted[order.tranche] += got;
+    filled.push({ order, shares: got });
+  }
+
+  // Pay the queue on that book, exactly as the contract requires.
+  const seniors = await readQueue(input.provider, scripts, "senior", networkId);
+  const tranche: Tranche = seniors.linked.length > 0 ? "senior" : "junior";
+  const queue =
+    tranche === "senior"
+      ? seniors
+      : await readQueue(input.provider, scripts, "junior", networkId);
+  const payable = (n: QueueNodeItem, at: VaultState) => {
+    if (payableFrom(params, n.entry) > from) return false;
+    if (tranche === "senior") return true;
+    const [shares, value] = trancheBook(at, tranche);
+    const amount = (n.entry.shares * value) / shares;
+    return juniorFloorHolds(
+      params,
+      withTranche(at, tranche, shares - n.entry.shares, value - amount),
+    );
+  };
+  const nodes: QueueNodeItem[] = [];
+  const amounts: bigint[] = [];
+  let final = book;
+  for (const n of queue.linked) {
+    if (nodes.length === Number(params.fillBatch) || !payable(n, final)) break;
+    const [shares, value] = trancheBook(final, tranche);
+    const amount = (n.entry.shares * value) / shares;
+    final = withTranche(final, tranche, shares - n.entry.shares, value - amount);
+    nodes.push(n);
+    amounts.push(amount);
+  }
+  // Reference inputs proving where paying stopped (spec *Fill*).
+  const proofs: UTxO[] = [];
+  const nextUnpaid = queue.linked[nodes.length];
+  if (nodes.length === 0) {
+    proofs.push(seniors.root.utxo);
+    if (tranche === "junior") {
+      proofs.push(queue.root.utxo);
+    }
+    if (nextUnpaid !== undefined) proofs.push(nextUnpaid.utxo);
+  } else {
+    if (tranche === "junior") proofs.push(seniors.root.utxo);
+    if (nodes.length < Number(params.fillBatch) && nextUnpaid !== undefined)
+      proofs.push(nextUnpaid.utxo);
+  }
+
   let settingsUtxo: UTxO | undefined;
+  let operator = params.operator;
   if (params.settings !== null) {
     if (input.settings === undefined)
       throw new Error("This vault needs its Settings ref");
     settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
     if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
+    operator = decodeSettingsOperator(settingsUtxo);
   }
-  // Proof that Create ran; without it the vault refuses the deposit.
+  // Proof that Create ran; without it the vault refuses the fill.
   const genesis = (
-    await input.provider.fetchAddressUTxOs(scripts.address, scripts.vaultHash + GENESIS_TOKEN)
+    await input.provider.fetchAddressUTxOs(
+      scripts.address,
+      scripts.vaultHash + GENESIS_TOKEN,
+    )
   )[0];
-  if (genesis === undefined) throw new Error("No genesis marker: not a vault created by Create");
+  if (genesis === undefined)
+    throw new Error("No genesis marker: not a vault created by Create");
+
+  const paid = nodes.map((n) => n.entry);
+  const mints: Record<string, bigint> = {};
+  const add = (name: string, q: bigint) => {
+    const v = (mints[name] ?? 0n) + q;
+    if (v === 0n) delete mints[name];
+    else mints[name] = v;
+  };
+  add(SHARE_TOKEN.senior, minted.senior);
+  add(SHARE_TOKEN.junior, minted.junior);
+  add(ORDER_TOKEN, -BigInt(orders.length));
+  add(SHARE_TOKEN[tranche], -paid.reduce((sum, e) => sum + e.shares, 0n));
+  for (const n of nodes) add(queueNodeName(n.key), -1n);
+
+  const protocol = await input.provider.fetchProtocolParameters(Number.NaN);
+  const shareOutput = (o: DepositOrder, shares: bigint) => {
+    const make = (lovelace: bigint) =>
+      output({
+        address: o.owner,
+        value: { lovelace, [scripts.vaultHash + SHARE_TOKEN[o.tranche]]: shares },
+      });
+    const need = minCoin(make(o.minUtxo), protocol);
+    return make(need > o.minUtxo ? need : o.minUtxo);
+  };
+  const spendVault = (utxo: UTxO) =>
+    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+  const root =
+    nodes.length > 0
+      ? await continuedOutput(
+          input.provider,
+          scripts,
+          queue.root.element,
+          nodes.at(-1)!.next,
+        )
+      : undefined;
+  const parts: PartEntry[] = [
+    spendVault(current.utxo),
+    ...orders.map((o) => spendVault(o.utxo)),
+    ...(root !== undefined
+      ? [spendVault(queue.root.utxo), ...nodes.map((n) => spendVault(n.utxo))]
+      : []),
+    mint.plutus({
+      script: scripts.vault,
+      redeemer: { data: VOID },
+      assets: mints,
+    }),
+    vaultLogic(scripts, fillAction()),
+    // Positional: state, root, payouts, then share outputs in input order.
+    stateOutput(scripts, params, final),
+    ...(root !== undefined ? [root.part] : []),
+    ...paid.map((e, i) =>
+      output({ address: e.owner, value: assetValue(params, e.minUtxo, amounts[i]!) }),
+    ),
+    ...filled.map((f) => shareOutput(f.order, f.shares)),
+    referenceInput({ utxo: genesis }),
+    settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
+    ...proofs.map((utxo) => referenceInput({ utxo })),
+    ...authorizationParts(operator, input.authorizer),
+    validity({ from, until }),
+  ];
+  const built = await builder.build(parts, { payer: input.wallet });
+  return { built, filled, paid };
+}
+
+/**
+ * Build a Cancel (spec *Cancel*): return `item` to its owner, exactly.
+ * Before `expiresAt` the wallet must be the owner (or pass `authorizer`
+ * for a script owner); from it on anyone may cancel.
+ */
+export async function cancelOrder(
+  input: SettingsInput & {
+    scripts: VaultScripts;
+    item: OrderItem;
+    authorizer?: ScriptAuthorizer;
+    now?: number;
+  },
+): Promise<BuiltTx> {
+  const { scripts, item } = input;
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
+  });
+  const now = input.now ?? (await chainTime(input.provider));
+  const expired = now >= Number(item.order.expiresAt);
+  const orderUnit = scripts.vaultHash + ORDER_TOKEN;
+  const refund: Record<string, bigint> = {};
+  for (const a of item.utxo.output.amount)
+    if (a.unit !== orderUnit) refund[a.unit] = BigInt(a.quantity);
+  const owner = deserializeAddress(item.order.owner);
+  const credential: Credential =
+    owner.pubKeyHash !== ""
+      ? { kind: "key", hash: owner.pubKeyHash }
+      : { kind: "script", hash: owner.scriptHash };
   const parts: PartEntry[] = [
     spend.plutus({
-      utxo: current.utxo,
+      utxo: item.utxo,
       script: scripts.vault,
       redeemer: { data: VOID },
     }),
     mint.plutus({
       script: scripts.vault,
       redeemer: { data: VOID },
-      assets: { [SHARE_TOKEN[tranche]]: minted },
+      assets: { [ORDER_TOKEN]: -1n },
     }),
-    vaultLogic(scripts, depositAction(tranche)),
-    stateOutput(scripts, params, next),
-    referenceInput({ utxo: genesis }),
-    settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
-    validity({ from, until }),
+    vaultLogic(scripts, cancelAction()),
+    output({ address: item.order.owner, value: refund }),
+    ...(expired
+      ? [
+          validity({
+            from: Math.max(slotStart(builder, now), Number(item.order.expiresAt)),
+            until: now + FILL_TTL_MS,
+          }),
+        ]
+      : authorizationParts(credential, input.authorizer)),
   ];
-  const builder = new TxBuilder({
-    network: input.network,
-    provider: input.provider,
-  });
-  const built = await builder.build(parts, { payer: input.wallet });
-  return { built, shares: minted };
+  return builder.build(parts, { payer: input.wallet });
 }
 
 // ## Queue
@@ -1448,6 +1790,25 @@ function queueEntry(v: PlutusJson | undefined, networkId: number): QueueEntry {
     insertedAt: int(f[3]),
     minUtxo: int(f[4]),
   };
+}
+
+/** Decode an order datum (CBOR hex). */
+export function decodeDepositOrder(
+  datumCbor: string,
+  networkId: number,
+): DepositOrder {
+  const f = fields(deserializeDatum<PlutusJson>(datumCbor), 0, 4);
+  return {
+    owner: serializeAddressObj(f[0] as never, networkId),
+    tranche: tranche(f[1]),
+    minUtxo: int(f[2]),
+    expiresAt: int(f[3]),
+  };
+}
+
+/** The operator in a Settings UTxO's current value. */
+function decodeSettingsOperator(utxo: UTxO): Credential {
+  return decodeSettings(utxo.output.plutusData!).state.current.operator;
 }
 
 /** Decode a queue datum (CBOR hex): a root or a node. */

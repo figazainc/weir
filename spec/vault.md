@@ -45,11 +45,12 @@ Settings instance. The admin can never move funds.
 
 | Actor   | Role                                                     |
 |---------|----------------------------------------------------------|
-| Senior  | Deposits into the senior tranche; queues withdrawals.    |
-| Junior  | Deposits into the junior tranche; queues withdrawals.    |
+| Senior  | Places senior deposit orders; queues withdrawals.        |
+| Junior  | Places junior deposit orders; queues withdrawals.        |
+| Operator | Fills deposit orders. Cannot stall exits (see *Fill*).  |
 | Sponsor | Creates the vault; may lock a junior commitment.         |
 | Admin   | Optional M-of-N multisig. Changes settings via timelock. |
-| Keeper  | Anyone. Builds settle, deploy, recall and harvest txs.   |
+| Keeper  | Anyone. Builds settle, admit, deploy, recall and harvest txs; cancels expired orders. |
 
 ## Parameters (fixed at creation)
 
@@ -65,9 +66,11 @@ Settings instance. The admin can never move funds.
 | `stake_pool`         | Initial pool for the reserve's stake.               |
 | `maturity`           | Time. After it, anyone latches wind-down. Mandatory. |
 | `junior_notice`      | Time a junior entry waits after insertion before it can be paid. |
-| `max_validity_width` | Widest validity range accepted on a request transaction. |
+| `max_validity_width` | Widest validity range accepted on Request and Fill. |
 | `admit_delay`        | Minimum age of a node before Settle may pay it. A few minutes. |
 | `max_deployed_entries` | Most adapters holding principal at once (bounds the state datum). |
+| `operator`           | Credential that may fill deposit orders. With Settings, Settings' `operator` replaces it. |
+| `fill_batch`         | Queue entries a Fill must pay when that many are payable. At least 1. |
 | `seed`               | One-shot `OutputReference` for the vault state NFT. |
 
 `seed` is a parameter of `vault_state`, `stake_pool` of
@@ -110,10 +113,13 @@ Settings checks the admin with
   by Settle. Authenticate queue node UTxOs.
 - **Genesis marker.** Policy `vault`, asset name `genesis`. Minted
   once, by Create, into its own UTxO at the vault address (no datum,
-  lovelace from the sponsor). No transition accepts it as an input,
-  so it is never spent. Deposit reads it as a reference input: proof
-  that Create ran (see *Script wiring*, step 1). Never spent, so the
-  reference never goes stale.
+  lovelace from the sponsor). Only Close spends it, burning it. Fill
+  reads it as a reference input: proof that Create ran (see *Script
+  wiring*, step 1). It never moves before Close, so the reference
+  never goes stale.
+- **Order tokens.** Policy `vault`, asset name `order`. Fungible: one
+  per deposit order UTxO, minted by PlaceOrder and burned by Fill or
+  Cancel. Authenticate order UTxOs.
 - **Settings NFT.** From contracts-library. Authenticates the Settings
   UTxO. Read as a reference input.
 - **Adapter positions.** Protocol-specific UTxOs or tokens. They are
@@ -139,6 +145,8 @@ record. Proposed `VaultSettings`:
 - `wind_down: Bool`. Latched by the vault; see *Wind-down*.
 - `stake_pool: PoolId`. Starts equal to the `stake_pool` parameter.
   See *Staking*.
+- `operator: Credential`. Who may fill deposit orders. Starts equal
+  to the `operator` parameter. A change is timelocked like any other.
 
 **Admin rotation is unsupported in v1.** The propose and apply
 credentials are parameters of the Settings instance, and the vault
@@ -151,8 +159,8 @@ manages its own signer set) is possible but out of scope for v1.
 input can never be supplied again. Therefore:
 - exit paths (request, settle, recall) never require the Settings
   reference input;
-- deposits and deployments require it, so `Close` permanently stops
-  them. That only reduces risk.
+- Fill and deployments require it, so `Close` permanently stops them.
+  That only reduces risk. Unfilled orders expire and are cancelled.
 - wind-down can no longer latch *through Settings* after `Close`; it
   still latches at `maturity`. The vault takes no new deposits or
   deployments until then, and exits keep working.
@@ -172,6 +180,7 @@ because a pause never blocks exits.
 
 When `settings` is `None` there is no admin and no Settings instance:
 - deposits are never paused;
+- the `operator` parameter fills orders, for the vault's life;
 - the `adapters` parameter is the allow-list, with its caps;
 - `maturity` is the only wind-down trigger.
 
@@ -196,9 +205,21 @@ datum (`on-chain/lib/weir/types.ak`):
   Close.
 - `wound_down: Bool`.
 
-The reserve is held in the state UTxO only. Every deposit, payout,
+The reserve is held in the state UTxO only. Every fill, payout,
 deploy and recall therefore touches that one UTxO, so they run one
-at a time. That is accepted for v1.
+at a time.
+
+**State contention.** Only one transaction per block can spend the
+state UTxO. No actor can use that to keep exits out:
+- deposits go through orders, which touch no shared UTxO; only the
+  operator can turn them into state spends (Fill);
+- every Fill must also pay the queue as Settle would (see *Fill*), so
+  the only actor who can repeat a state spend at will moves exits
+  forward each time;
+- Harvest needs rewards above zero (about once an epoch); WindDown,
+  Release and Close happen once.
+Anyone running Settle can make a Fill fail and be rebuilt. That
+delays deposits, never exits.
 
 **Accounting identity**, kept by every transaction:
 
@@ -223,6 +244,7 @@ or in tranche values:
 | Queue root       | Sponsor, at creation      | At Close                     |
 | Genesis marker   | Sponsor, at creation      | At Close                     |
 | Queue node       | Requester                 | Added to the payout          |
+| Deposit order    | Owner                     | With the shares, or on Cancel |
 | Adapter position | Deployed amount           | On recall (counts as principal) |
 
 Each UTxO records its min-UTxO amount in its datum, because the
@@ -354,7 +376,7 @@ continuation keeps value and datum except the link.
   window can sort first. Wallets should use narrow windows.
 - **Ties within a slot** are broken by key. A requester can grind
   keys (by choosing inputs) to win a tie; this only reorders
-  requests with the same timestamp. Accepted.
+  requests with the same timestamp.
 - **Spam.** There is no minimum request, so holdings can be split
   into any number of one-share entries. Unlinked spam does nothing
   until linked. Linked spam delays the requests behind it by about
@@ -419,7 +441,7 @@ depends on its own:
    mint the NFT into a script of their own, then send it to the vault
    address with any datum, since creating an output runs no script.
    Such a state has no queue roots, so deposits into it could never
-   exit. Deposit therefore requires the genesis marker, which only
+   exit. Fill therefore requires the genesis marker, which only
    Create mints. Only Close burns it.
 2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
    through the state NFT (see *Staking*).
@@ -559,22 +581,83 @@ UTxO to the exact `vault` address with the state NFT.
   registered, it only delegates the same way, with
   `stake_deposit = 0`.
 
-### Deposit (tranche T)
+### PlaceOrder (anyone)
 
+- Creates one order UTxO at the exact vault address, with no
+  reference script and an inline `DepositOrder`:
+  `{ owner, tranche, min_utxo, expires_at }`. Its value is exactly
+  the order token, `min_utxo > 0` lovelace and `amount > 0` of
+  `asset` (in an ADA vault, `amount` is the lovelace above
+  `min_utxo`).
+- Mints exactly one order token; spends no `vault` input.
+- `owner` passes the payable-address check (see *Request*). It
+  receives the shares or the refund.
+- Touches no shared UTxO, so vault traffic cannot block it.
+
+### Fill (operator)
+
+- Authorised by the operator (`authorization.is_authorized`): the
+  Settings `operator` when the vault has Settings, else the
+  `operator` parameter.
 - Blocked if `deposits_paused` or `wind_down` is set in Settings, if
   `wound_down`, or unless the validity range ends before `maturity`.
-- Spends the state UTxO and recreates it; no other `vault` input or
-  output.
-- Reads the genesis marker as a reference input. Without it the state
-  may be forged (see *Script wiring*, step 1).
-- Only `value_T` and `shares_T` change: `value_T` grows by the
-  deposited `amount > 0`.
-- Mint exactly `floor(amount * shares_T / value_T)` T shares, which
-  must be positive. A tranche with both shares and value at zero is
-  empty and mints 1:1. A tranche with exactly one of them at zero
-  has no price, and deposits into it are rejected.
-- **Senior:** after the deposit,
-  `junior_value * 10_000 >= min_junior_bps * total`.
+- Spends the state UTxO, at least one order, and, when paying, one
+  root and the nodes it pays. Reads the genesis marker as a
+  reference input. Without it the state may be forged (see *Script
+  wiring*, step 1).
+- Each order must not have expired: the validity range ends before
+  its `expires_at`.
+- **Orders.** Priced in ledger input order, each at the book left by
+  the ones before it: `floor(amount * shares_T / value_T)` T shares,
+  which must be positive. A tranche with both shares and value at
+  zero is empty and mints 1:1; one with exactly one of them at zero
+  has no price and rejects the order. The operator chooses which
+  orders go in, not their order.
+- **Paying the queue (mandatory).** On the book after the orders, the
+  Fill pays T's head entries by Settle's rules (seniors first,
+  `admit_delay`, `junior_notice`, the junior floor, exact payouts,
+  burns). It pays `fill_batch` entries, or fewer only when the next
+  entry is not payable or the list ends. "Not payable" is proven from
+  reference inputs:
+  - paying nothing: the senior root, and the senior head if any; if
+    the senior list is empty, the junior root and the junior head if
+    any. Each head shown must not be payable;
+  - stopping early: the next node of T, which must not be payable.
+  Only the operator can repeat Fill, so this is what stops it from
+  keeping Settle out and stalling exits. Paying one tranche per Fill
+  is enough: each Fill moves the queue forward while anything is
+  payable.
+- While the head entry is unpaid only because the reserve cannot
+  cover it, Fill is refused, so a Recall can land.
+- The validity range is at most `max_validity_width` wide. Otherwise
+  an early lower bound would make every head look too young to pay.
+  So the operator can delay a payable entry by at most that width.
+- Outputs are positional: the state, the root (when paying), one
+  payout per paid entry, then one share output per order, in input
+  order. Each share output is at the order's exact `owner`, with no
+  datum or reference script, exactly the minted shares, and at least
+  the order's `min_utxo` lovelace. One output therefore cannot
+  satisfy two orders.
+- Mints exactly the shares, burns exactly one order token per order,
+  plus what the payouts burn.
+- If any senior shares are minted or juniors paid, the final state
+  keeps `junior_value * 10_000 >= min_junior_bps * total`.
+- Fill time is the operator's choice. It runs Harvest too, so it can
+  time its own deposits around a booking more reliably than others
+  (see *Harvest*, *Yield capture*). Accepted as trust in the operator.
+  Exits never depend on that trust.
+
+### Cancel (owner, or anyone after expiry)
+
+- Spends exactly one order and returns its exact value, less the
+  order token, to `owner`, with no datum or reference script. Burns
+  the order token. No other `vault` input or output.
+- Authorised by the owner's payment credential, or by anyone once the
+  validity range starts at or after `expires_at`. The expiry path
+  means an order the operator never fills is always returned, even
+  to a script owner that cannot authorise.
+- Reads no state, so it works while paused, after wind-down and after
+  Close.
 
 ### Request withdrawal (tranche T)
 
@@ -854,13 +937,15 @@ alternatives are listed under *Future work*.
    once, and burns exactly its shares.
 5. **Loss order.** Losses reduce `junior_value` to zero before
    `senior_value`.
-6. **Junior floor.** No senior deposit or junior payout breaks
+6. **Junior floor.** No senior fill or junior payout breaks
    `min_junior_bps`, except after wind-down.
 7. **Admin bound.** No path authorised only by the admin changes values,
    shares or `deployed`, and no admin setting can send funds outside
    the `adapters` parameter or above its caps.
 8. **Exits never paused.** Request, settle and recall do not read
    `deposits_paused` and do not require the Settings reference input.
+   No actor can keep the state UTxO from Settle: every Fill also pays
+   the queue.
 9. **Capped deployment.** Per-adapter `cap` and `min_reserve_bps`
    hold after every deploy.
 10. **Rounding.** Every division rounds in the vault's favour.
@@ -877,6 +962,9 @@ alternatives are listed under *Future work*.
   (malformed hash, pointer), which would block its queue.
 - Queue insertion: skipping ahead, withholding others' admission, or
   racing the insertion point.
+- State contention: repeating state spends to keep Settle out.
+- Order theft: an order UTxO spent by any transaction but its Fill or
+  Cancel.
 - Third-party risk: an adapter's protocol is upgraded by its admin.
 
 ## Library usage
@@ -884,7 +972,7 @@ alternatives are listed under *Future work*.
 | Module                                  | Used | Reason if not          |
 |-----------------------------------------|------|------------------------|
 | `contracts_library/settings`            | yes  |                        |
-| `contracts_library/authorization`       | yes  |                        |
+| `contracts_library/authorization`       | yes  | Settings admin, Fill operator, Cancel owner. |
 | `contracts_library/withdraw_zero`       | yes  | Not for `vault_stake`: must accept delegation and deregistration. |
 | `contracts_library/upgradeability`      | no   | Variants are new instances by design. |
 | one-shot mint (`vault_state`)           | ours | The library has no one-shot policy helper. |
@@ -915,8 +1003,9 @@ scope for our audit.
    waits at least this long; keepers and owners need that time to
    link older nodes.
 6. **`VaultSettings` layout.** (*Settings*) Final once Deploy exists.
-7. **Batch sizes.** (*Settle*, *Admit*) Nodes paid per Settle and
-   linked per Admit, from execution budget benchmarks.
+7. **Batch sizes.** (*Settle*, *Admit*, *Fill*) Nodes paid per
+   Settle, linked per Admit, and `fill_batch`, from execution budget
+   benchmarks.
 
 ### Assumptions to confirm
 
@@ -986,7 +1075,7 @@ scope for our audit.
     yield still pending when the last holder exits would block Close
     without a release rule.
 
-21. **Deposit orders.** (*Deposit*) A deposit waits in an order UTxO
-    and mints shares at the price after the next yield event. Closes
-    yield capture exactly, with no exit friction. Costs: a new UTxO
-    type, a fill transaction, and a rule for unfilled orders.
+21. **Fills priced after the next yield event.** (*Fill*) An order
+    mints shares at the price after the next booking. Closes yield
+    capture exactly, with no exit friction; every deposit waits up to
+    an epoch.

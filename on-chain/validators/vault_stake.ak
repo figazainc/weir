@@ -12,7 +12,7 @@
 //// the `stake_pool` parameter.
 
 use aiken/collection/list
-use cardano/address.{Credential, Script, from_script}
+use cardano/address.{Credential, Script, VerificationKey, from_script}
 use cardano/assets.{PolicyId}
 use cardano/certificate.{
   AlwaysAbstain, AlwaysNoConfidence, Certificate, Delegate,
@@ -170,6 +170,7 @@ fn with_settings() -> Transaction {
       adapters: [],
       wind_down: False,
       stake_pool: settings_pool,
+      operator: VerificationKey(#"44"),
     },
   }
   let input = Input {

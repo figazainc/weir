@@ -54,6 +54,7 @@ const initial: VaultSettings = {
   adapters: [],
   windDown: false,
   stakePool: "33".repeat(28),
+  operator: { kind: "key", hash: "44".repeat(28) },
 };
 
 async function newWallet(provider: YaciProvider) {

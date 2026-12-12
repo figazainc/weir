@@ -32,6 +32,7 @@ const initial: VaultSettings = {
   adapters: [],
   windDown: false,
   stakePool: "33".repeat(28),
+  operator: { kind: "key", hash: "44".repeat(28) },
 };
 
 (indexerUrl !== "" ? describe : describe.skip)("VaultSettings on a Yaci devnet", () => {

@@ -1,3 +1,5 @@
+import { deserializeAddress } from "@meshsdk/core";
+
 import { bundledBlueprint, hasBundledBlueprint } from "./blueprint.js";
 import {
   type ChainEnv,
@@ -110,6 +112,8 @@ async function settingsInit(stakePool: string, applyDelay: number): Promise<void
     adapters: [],
     windDown: false,
     stakePool,
+    // The admin wallet fills deposit orders until Settings names another.
+    operator: { kind: "key", hash: deserializeAddress(address).pubKeyHash },
   };
   const { built, deployment } = await launchSettings({
     provider,

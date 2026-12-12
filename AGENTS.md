@@ -78,13 +78,14 @@ deterministic withdrawal queue. Its specification is
 [`spec/vault.md`](spec/vault.md); read it before changing a validator or
 transaction. The generated gift-card example has been removed.
 
-Three scripts, applied in this order (spec *Script wiring*):
+Four scripts, applied in this order (spec *Script wiring*):
 `vault_state(seed)` mints the state NFT; `vault_stake` is the vault
-address's stake credential; `vault` holds the spend address, the
-share policy and the withdraw-0 logic
-(`on-chain/lib/weir/vault_logic.ak`). Off-chain,
+address's stake credential; `pro_rata_yield` splits booked yield;
+`vault` holds the spend address, the share policy and the withdraw-0
+logic (`on-chain/lib/weir/vault_logic.ak`). Off-chain,
 `off-chain/src/vault.ts` derives them from the blueprint and builds
-register, Create and Deposit.
+register, Create, Deposit, Request, Admit, Settle, Harvest,
+WindDown, Release and Close.
 
 The vault's admin controls (`VaultSettings`) live in a Settings instance
 from the [contracts-library](https://github.com/input-output-hk/contracts-library)

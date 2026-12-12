@@ -20,14 +20,16 @@ use cardano/certificate.{
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
 }
+use contracts_library/authorization
 use weir/settings
 use weir/types.{
-  Admit, Close, Create, Deposit, Harvest, Junior, QueueElement, QueueEntry,
-  QueueLink, QueueNode, QueueRoot, Release, Request, Senior, Settle, Tranche,
-  VaultAction, VaultParams, VaultState, WindDown, bps_denominator,
-  genesis_token_name, is_payable_address, is_request_time, junior_token_name,
-  lovelace, params_are_valid, position, queue_end, queue_node_key,
-  queue_node_name, queue_root_name, queue_unlinked, share_token_name,
+  Admit, Cancel, Close, Create, DepositOrder, Fill, Harvest, Junior, PlaceOrder,
+  QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release, Request,
+  Senior, Settle, Tranche, VaultAction, VaultAsset, VaultParams, VaultState,
+  WindDown, bps_denominator, genesis_token_name, is_lovelace, is_payable_address,
+  is_request_time, junior_token_name, lovelace, order_token_name,
+  params_are_valid, position, queue_end, queue_node_key, queue_node_name,
+  queue_root_name, queue_unlinked, senior_token_name, share_token_name,
   sorts_before, state_token_name,
 }
 
@@ -80,7 +82,7 @@ pub fn validate(
     },
     when action is {
       Create -> create(params, wiring, tx)
-      Deposit { tranche } -> deposit(params, wiring, tranche, tx)
+      Fill -> fill(params, wiring, tx)
       Request { tranche, seed } -> request(params, wiring, tranche, seed, tx)
       Admit { tranche } -> admit(wiring, tranche, tx)
       Settle { tranche } -> settle(params, wiring, tranche, tx)
@@ -88,6 +90,8 @@ pub fn validate(
       Release -> release(params, wiring, tx)
       Close -> close(wiring, tx)
       Harvest -> harvest(params, wiring, tx)
+      PlaceOrder -> place_order(params, wiring, tx)
+      Cancel -> cancel(params, wiring, tx)
     },
   }
 }
@@ -189,36 +193,374 @@ fn is_empty_root(output: Output, wiring: Wiring, tranche: Tranche) -> Bool {
 
 // ## Deposit
 
-/// Add `asset` to the reserve and mint `tranche` shares for it,
-/// rounded down. Blocked while paused, after a wind-down signal and
-/// from `maturity` on.
-pub fn deposit(
+// ## Deposit orders
+
+/// Fill deposit orders into the state, then pay what is payable in the
+/// queue. Operator only. Paying is mandatory so the operator, the only
+/// one who can repeat Fill, can never keep Settle out and stall exits.
+///
+/// Orders are priced in input order, each at the book left by the ones
+/// before it. Then the queue is paid on the resulting book, exactly as
+/// Settle would, up to `fill_batch` entries of one tranche. Fewer is
+/// allowed only when the next entry is not payable, proven from
+/// reference inputs.
+///
+/// Outputs, in order: the state, the paid tranche's root (when paying),
+/// one payout per paid entry, then one share output per order.
+pub fn fill(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
+  let (state_inputs, others) = list.partition(
+    vault_inputs(tx, wiring),
+    is_state_input(_, wiring),
+  )
+  expect [state_input] = state_inputs
+  let (order_inputs, queue_inputs) = list.partition(
+    others,
+    fn(i) {
+      assets.quantity_of(i.output.value, wiring.own, order_token_name) == 1
+    },
+  )
+  expect [_, ..] = order_inputs
+  let old = state_from_input(state_input, wiring)
+  expect Some((lower, upper)) = finite_bounds(tx.validity_range)
+  let orders = list.map(
+    order_inputs,
+    fn(input) { order_from_output(input.output, params, wiring) },
+  )
+  expect [state_output, ..rest] = tx.outputs
+  let new = state_from_output(state_output, params, wiring)
+  let (paid, root_output, payouts, share_outputs) = when queue_inputs is {
+    [] -> (None, None, [], rest)
+    _ -> {
+      let elements = list.map(
+        queue_inputs,
+        fn(input) { element_from_input(input, wiring) },
+      )
+      expect ([root], nodes) = list.partition(elements, is_root)
+      expect [] != nodes
+      expect [root_output, ..later] = rest
+      let count = list.length(nodes)
+      (
+        Some((root, nodes)),
+        Some(root_output),
+        list.take(later, count),
+        list.drop(later, count),
+      )
+    }
+  }
+  let (book, minted) = fill_in_order(wiring.own, orders, share_outputs, old)
+  let operator = when params.settings is {
+    None -> params.operator
+    Some(nft) -> settings.read(tx, nft).operator
+  }
+  let paid_ok = when paid is {
+    None -> nothing_payable(params, wiring, book, lower, tx)
+    Some((root, nodes)) -> {
+      expect QueueRoot { tranche, next: first, .. } = root
+      expect Some(root_output) = root_output
+      let (in_order, rest_link) = walk(first, nodes)
+      let (shares, value) = tranche_book(book, tranche)
+      let (shares, value, burned) = pay_in_order(
+        params,
+        tranche,
+        in_order,
+        payouts,
+        shares,
+        value,
+        0,
+        tranche == Junior,
+        lower,
+      )
+      let final = with_tranche(book, tranche, shares, value)
+      and {
+        when tranche is {
+          Senior -> True
+          Junior -> senior_queue_is_empty(tx, wiring)
+        },
+        continues(root, root_output, rest_link, wiring),
+        new == final,
+        list.length(in_order) == params.fill_batch || !payable_at(
+          params,
+          wiring,
+          tranche,
+          rest_link,
+          final,
+          lower,
+          tx,
+        ),
+        mints(tx, wiring.own) == fill_mints(
+          wiring.own,
+          minted,
+          list.length(orders),
+          Some((tranche, in_order, burned)),
+        ),
+        tranche == Senior || junior_floor_holds(params, new),
+      }
+    }
+  }
+  and {
+    vault_outputs(tx, wiring) == when root_output is {
+      None -> [state_output]
+      Some(root_output) -> [state_output, root_output]
+    },
+    paid_ok,
+    when paid is {
+      None -> and {
+          new == book,
+          mints(tx, wiring.own) == fill_mints(
+            wiring.own,
+            minted,
+            list.length(orders),
+            None,
+          ),
+        }
+      Some(_) -> True
+    },
+    // Bounds how far back the operator can set `lower`, which would
+    // make queue heads look too young to pay.
+    upper - lower <= params.max_validity_width,
+    list.all(
+      orders,
+      fn(o) { interval.is_entirely_before(tx.validity_range, o.1st.expires_at) },
+    ),
+    // A forged state (NFT moved here outside Create) has no roots, so
+    // deposits into it could never exit.
+    genesis_is_referenced(tx, wiring),
+    deposits_open(params, old, tx),
+    // Senior deposits lower junior's share; checking the final state
+    // covers every order.
+    minted.1st == 0 || junior_floor_holds(params, new),
+    authorization.is_authorized(operator, tx.extra_signatories, tx.withdrawals),
+  }
+}
+
+/// Price each order at the book left by the ones before it, checking
+/// its share output. Returns the book and the (senior, junior) shares
+/// minted.
+fn fill_in_order(
+  own: PolicyId,
+  orders: List<(DepositOrder, Int)>,
+  outputs: List<Output>,
+  book: VaultState,
+) -> (VaultState, (Int, Int)) {
+  when orders is {
+    [] -> (book, (0, 0))
+    [(order, amount), ..rest] -> {
+      expect [output, ..later] = outputs
+      let (shares, value) = tranche_book(book, order.tranche)
+      expect Some(minted) = shares_for_deposit(amount, shares, value)
+      expect and {
+          minted > 0,
+          output.address == order.owner,
+          // At least the order's lovelace (the operator may add some),
+          // and exactly the minted shares.
+          assets.lovelace_of(output.value) >= order.min_utxo,
+          assets.without_lovelace(output.value) == assets.from_asset(
+            own,
+            share_token_name(order.tranche),
+            minted,
+          ),
+          output.datum == NoDatum,
+          output.reference_script == None,
+        }
+      let book = with_tranche(
+        book,
+        order.tranche,
+        shares + minted,
+        value + amount,
+      )
+      let (book, (senior, junior)) = fill_in_order(own, rest, later, book)
+      when order.tranche is {
+        Senior -> (book, (senior + minted, junior))
+        Junior -> (book, (senior, junior + minted))
+      }
+    }
+  }
+}
+
+/// Exactly what Fill mints under the `vault` policy: the shares, the
+/// burned order tokens and, when paying, what Settle would burn.
+fn fill_mints(
+  own: PolicyId,
+  minted: (Int, Int),
+  orders: Int,
+  paid: Option<(Tranche, List<(ByteArray, QueueEntry)>, Int)>,
+) -> Pairs<ByteArray, Int> {
+  let base = assets.zero
+    |> assets.add(own, senior_token_name, minted.1st)
+    |> assets.add(own, junior_token_name, minted.2nd)
+    |> assets.add(own, order_token_name, -orders)
+  let all = when paid is {
+    None -> base
+    Some((tranche, entries, burned)) ->
+      list.foldl(
+        entries,
+        assets.add(base, own, share_token_name(tranche), -burned),
+        fn(pair, acc) { assets.add(acc, own, queue_node_name(pair.1st), -1) },
+      )
+  }
+  assets.tokens(all, own) |> dict.to_pairs
+}
+
+/// True when nothing in the queue is payable: the senior queue's head
+/// is too young, or the senior queue is empty and the junior queue is
+/// empty or its head is not payable. Proven from reference inputs.
+fn nothing_payable(
+  params: VaultParams,
+  wiring: Wiring,
+  book: VaultState,
+  lower: Int,
+  tx: Transaction,
+) -> Bool {
+  let senior = referenced_root(tx, wiring, Senior)
+  if senior != queue_end {
+    !payable_at(params, wiring, Senior, senior, book, lower, tx)
+  } else {
+    !payable_at(
+      params,
+      wiring,
+      Junior,
+      referenced_root(tx, wiring, Junior),
+      book,
+      lower,
+      tx,
+    )
+  }
+}
+
+/// Is the entry at `link` payable on `book`, by the rules Settle
+/// applies? `queue_end` is never payable. Otherwise the node must be a
+/// reference input at exactly that position.
+fn payable_at(
   params: VaultParams,
   wiring: Wiring,
   tranche: Tranche,
+  link: QueueLink,
+  book: VaultState,
+  lower: Int,
   tx: Transaction,
 ) -> Bool {
-  expect [input] = vault_inputs(tx, wiring)
+  if link == queue_end {
+    False
+  } else {
+    expect Some(input) = list.find(
+      tx.reference_inputs,
+      fn(i) {
+        assets.quantity_of(
+          i.output.value,
+          wiring.own,
+          queue_node_name(link.key),
+        ) == 1
+      },
+    )
+    expect QueueNode { key, entry, .. } = element_from_input(input, wiring)
+    expect position(key, entry) == link
+    let (shares, value) = tranche_book(book, tranche)
+    let after = with_tranche(
+      book,
+      tranche,
+      shares - entry.shares,
+      value - payout_for(entry.shares, shares, value),
+    )
+    and {
+      lower >= entry.inserted_at + params.admit_delay,
+      when tranche is {
+        Senior -> True
+        Junior -> and {
+            lower >= entry.inserted_at + params.junior_notice,
+            junior_floor_holds(params, after),
+          }
+      },
+    }
+  }
+}
+
+/// The first link of `tranche`'s root, read from a reference input.
+fn referenced_root(
+  tx: Transaction,
+  wiring: Wiring,
+  tranche: Tranche,
+) -> QueueLink {
+  expect Some(input) = list.find(
+    tx.reference_inputs,
+    fn(i) {
+      assets.quantity_of(i.output.value, wiring.own, queue_root_name(tranche)) == 1
+    },
+  )
+  expect QueueRoot { tranche: t, next, .. } = element_from_input(input, wiring)
+  expect t == tranche
+  next
+}
+
+/// Lock a deposit in an order UTxO. Anyone; touches no other vault
+/// UTxO, so it cannot be blocked by vault traffic.
+pub fn place_order(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
   expect [output] = vault_outputs(tx, wiring)
-  let old = state_from_input(input, wiring)
-  let new = state_from_output(output, params, wiring)
-  let (old_shares, old_value) = tranche_book(old, tranche)
-  let amount = tranche_book(new, tranche).2nd - old_value
-  expect Some(minted) = shares_for_deposit(amount, old_shares, old_value)
+  let (order, _) = order_from_output(output, params, wiring)
   and {
-    amount > 0,
-    minted > 0,
-    new == with_tranche(old, tranche, old_shares + minted, old_value + amount),
-    mints(tx, wiring.own) == [Pair(share_token_name(tranche), minted)],
-    // F4: a forged state (NFT moved here outside Create) has no roots,
-    // so deposits into it could never exit.
-    genesis_is_referenced(tx, wiring),
-    deposits_open(params, old, tx),
-    when tranche is {
-      Senior -> junior_floor_holds(params, new)
-      Junior -> True
+    vault_inputs(tx, wiring) == [],
+    output.address == vault_address(wiring),
+    output.reference_script == None,
+    is_payable_address(order.owner),
+    mints(tx, wiring.own) == [Pair(order_token_name, 1)],
+  }
+}
+
+/// Return an unfilled order to its owner: authorized by the owner's
+/// payment credential, or by anyone from `expires_at` on. Reads no
+/// state, so it works while paused, after wind-down and after Close.
+pub fn cancel(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
+  expect [input] = vault_inputs(tx, wiring)
+  let (order, _) = order_from_output(input.output, params, wiring)
+  expect [refund, ..] = tx.outputs
+  and {
+    vault_outputs(tx, wiring) == [],
+    mints(tx, wiring.own) == [Pair(order_token_name, -1)],
+    refund.address == order.owner,
+    refund.value == assets.add(
+      input.output.value,
+      wiring.own,
+      order_token_name,
+      -1,
+    ),
+    refund.datum == NoDatum,
+    refund.reference_script == None,
+    or {
+      interval.is_entirely_after(tx.validity_range, order.expires_at - 1),
+      authorization.is_authorized(
+        order.owner.payment_credential,
+        tx.extra_signatories,
+        tx.withdrawals,
+      ),
     },
   }
+}
+
+/// An order UTxO's datum and amount. Its value must be exactly the
+/// order token, `min_utxo` lovelace and a positive amount of the vault
+/// asset.
+fn order_from_output(
+  output: Output,
+  params: VaultParams,
+  wiring: Wiring,
+) -> (DepositOrder, Int) {
+  expect InlineDatum(data) = output.datum
+  expect order: DepositOrder = data
+  let VaultAsset { policy_id, asset_name } = params.asset
+  let amount = if is_lovelace(params.asset) {
+    assets.lovelace_of(output.value) - order.min_utxo
+  } else {
+    assets.quantity_of(output.value, policy_id, asset_name)
+  }
+  expect and {
+      amount > 0,
+      order.min_utxo > 0,
+      output.value == (
+        assets.from_lovelace(order.min_utxo)
+          |> assets.add(policy_id, asset_name, amount)
+          |> assets.add(wiring.own, order_token_name, 1)
+      ),
+    }
+  (order, amount)
 }
 
 fn deposits_open(

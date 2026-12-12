@@ -1,4 +1,4 @@
-//// Tests for `weir/vault_logic`: Create, Deposit, Request, Admit,
+//// Tests for `weir/vault_logic`: Create, Fill, PlaceOrder, Cancel, Request, Admit,
 //// Settle, WindDown, Release and Close.
 
 use aiken/collection/list
@@ -15,15 +15,16 @@ use cardano/transaction.{
 }
 use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
-  Admit, Close, Deposit, Harvest, Junior, QueueElement, QueueEntry, QueueLink,
-  QueueNode, QueueRoot, Release, Request, Senior, SettingsNft, Settle,
-  StoredSettings, Tranche, VaultParams, VaultSettings, VaultState, WindDown,
-  genesis_token_name, junior_token_name, lovelace, position, queue_end,
-  queue_node_key, queue_node_name, queue_root_name, queue_unlinked,
-  senior_token_name, share_token_name, state_token_name,
+  Admit, Cancel, Close, DepositOrder, Fill, Harvest, Junior, PlaceOrder,
+  QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release, Request,
+  Senior, SettingsNft, Settle, StoredSettings, Tranche, VaultParams,
+  VaultSettings, VaultState, WindDown, genesis_token_name, junior_token_name,
+  lovelace, order_token_name, position, queue_end, queue_node_key,
+  queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
+  share_token_name, state_token_name,
 }
 use weir/vault_logic.{
-  Wiring, create, deposit, junior_floor_holds, payout_for, shares_for_deposit,
+  Wiring, create, fill, junior_floor_holds, payout_for, shares_for_deposit,
   state_value, validate, vault_address,
 }
 
@@ -66,8 +67,21 @@ fn params() -> VaultParams {
     junior_notice: 604_800_000,
     max_validity_width: 600_000,
     admit_delay: 300_000,
+    operator: VerificationKey(operator_key),
+    fill_batch: 3,
   }
 }
+
+const operator_key = #"44444444444444444444444444444444444444444444444444444444"
+
+const depositor_key =
+  #"55555555555555555555555555555555555555555555555555555555"
+
+const depositor =
+  Address {
+    payment_credential: VerificationKey(depositor_key),
+    stake_credential: None,
+  }
 
 fn admin_params() -> VaultParams {
   VaultParams { ..params(), settings: Some(settings_nft) }
@@ -210,7 +224,58 @@ fn relink(element: QueueElement, next: QueueLink) -> QueueElement {
   }
 }
 
-/// A deposit of `amount` into `tranche`, minting `minted` shares.
+fn order_of(tranche: Tranche, expires_at: Int) -> DepositOrder {
+  DepositOrder { owner: depositor, tranche, min_utxo: 2_000_000, expires_at }
+}
+
+fn order_output(order: DepositOrder, amount: Int) -> Output {
+  Output {
+    address: vault_address(wiring),
+    value: assets.from_lovelace(order.min_utxo + amount)
+      |> assets.add(wiring.own, order_token_name, 1),
+    datum: InlineDatum(order),
+    reference_script: None,
+  }
+}
+
+fn order_input(order: DepositOrder, amount: Int, index: Int) -> Input {
+  Input {
+    output_reference: OutputReference {
+      transaction_id: #"0404040404040404040404040404040404040404040404040404040404040404",
+      output_index: index,
+    },
+    output: order_output(order, amount),
+  }
+}
+
+fn share_output(tranche: Tranche, minted: Int) -> Output {
+  Output {
+    address: depositor,
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(wiring.own, share_token_name(tranche), minted),
+    datum: NoDatum,
+    reference_script: None,
+  }
+}
+
+fn value_of(state: VaultState, tranche: Tranche) -> Int {
+  when tranche is {
+    Senior -> state.senior_value
+    Junior -> state.junior_value
+  }
+}
+
+/// Both roots empty, read to prove nothing is payable.
+fn empty_queue_refs() -> List<Input> {
+  [
+    genesis_ref(),
+    queue_input(empty_root(Senior), 7),
+    queue_input(empty_root(Junior), 8),
+  ]
+}
+
+/// A Fill of one order into `tranche` (its value change from `old` to
+/// `new`), minting `minted` shares and paying nothing.
 fn deposit_tx(
   p: VaultParams,
   old: VaultState,
@@ -218,17 +283,29 @@ fn deposit_tx(
   tranche: Tranche,
   minted: Int,
 ) -> Transaction {
-  let name = when tranche is {
-    Senior -> senior_token_name
-    Junior -> junior_token_name
-  }
+  let amount = value_of(new, tranche) - value_of(old, tranche)
   Transaction {
     ..logic_tx(),
-    inputs: [state_input(p, old)],
-    reference_inputs: [genesis_ref()],
-    outputs: [state_output(p, new)],
-    mint: assets.from_asset(wiring.own, name, minted),
+    inputs: [
+      state_input(p, old),
+      order_input(order_of(tranche, maturity), amount, 0),
+    ],
+    reference_inputs: empty_queue_refs(),
+    outputs: [state_output(p, new), share_output(tranche, minted)],
+    mint: assets.from_asset(wiring.own, share_token_name(tranche), minted)
+      |> assets.add(wiring.own, order_token_name, -1),
+    extra_signatories: [operator_key],
   }
+}
+
+/// Deposit tests run as single-order Fills.
+fn deposit(
+  p: VaultParams,
+  w: Wiring,
+  _tranche: Tranche,
+  tx: Transaction,
+) -> Bool {
+  fill(p, w, tx)
 }
 
 fn settings_ref(paused: Bool, wind_down: Bool) -> Input {
@@ -238,6 +315,7 @@ fn settings_ref(paused: Bool, wind_down: Bool) -> Input {
       adapters: [],
       wind_down,
       stake_pool: #"00000000000000000000000000000000000000000000000000000000",
+      operator: VerificationKey(operator_key),
     },
   }
   Input {
@@ -564,7 +642,12 @@ test deposit_rejects_wound_down_vault() fail {
 test deposit_rejects_without_genesis() fail {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
-  deposit(params(), wiring, Senior, Transaction { ..tx, reference_inputs: [] })
+  deposit(
+    params(),
+    wiring,
+    Senior,
+    Transaction { ..tx, reference_inputs: list.drop(empty_queue_refs(), 1) },
+  )
 }
 
 test deposit_rejects_genesis_of_another_policy() fail {
@@ -582,7 +665,10 @@ test deposit_rejects_genesis_of_another_policy() fail {
     params(),
     wiring,
     Senior,
-    Transaction { ..tx, reference_inputs: [fake] },
+    Transaction {
+      ..tx,
+      reference_inputs: [fake, ..list.drop(empty_queue_refs(), 1)],
+    },
   )
 }
 
@@ -646,7 +732,7 @@ test deposit_open_with_admin() {
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
   let tx = Transaction {
     ..tx,
-    reference_inputs: [genesis_ref(), settings_ref(False, False)],
+    reference_inputs: [settings_ref(False, False), ..empty_queue_refs()],
   }
   deposit(admin_params(), wiring, Senior, tx)
 }
@@ -666,7 +752,7 @@ test deposit_rejects_while_paused() fail {
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
   let tx = Transaction {
     ..tx,
-    reference_inputs: [genesis_ref(), settings_ref(True, False)],
+    reference_inputs: [settings_ref(True, False), ..empty_queue_refs()],
   }
   deposit(admin_params(), wiring, Senior, tx)
 }
@@ -676,7 +762,7 @@ test deposit_rejects_after_wind_down_signal() fail {
   let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
   let tx = Transaction {
     ..tx,
-    reference_inputs: [genesis_ref(), settings_ref(False, True)],
+    reference_inputs: [settings_ref(False, True), ..empty_queue_refs()],
   }
   deposit(admin_params(), wiring, Senior, tx)
 }
@@ -728,8 +814,8 @@ test prop_priced_junior_deposit_is_accepted(case via priced_deposit()) {
     junior_value: value + amount,
   }
   let tx = deposit_tx(params(), old, new, Junior, minted)
-  expect [input] = tx.inputs
-  expect [output] = tx.outputs
+  expect [input, ..] = tx.inputs
+  expect [output, ..] = tx.outputs
   let added = assets.lovelace_of(output.value) - assets.lovelace_of(
     input.output.value,
   )
@@ -758,7 +844,7 @@ test validate_rejects_state_mint_outside_create() fail {
   let (old, new) = senior_deposit()
   let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
   let mint = assets.add(tx.mint, wiring.state_policy, state_token_name, 1)
-  validate(params(), wiring, Deposit(Senior), Transaction { ..tx, mint })
+  validate(params(), wiring, Fill, Transaction { ..tx, mint })
 }
 
 // ## Queue fixtures
@@ -2382,7 +2468,7 @@ test deposit_rejects_reward_withdrawal() fail {
   validate(
     params(),
     wiring,
-    Deposit { tranche: Senior },
+    Fill,
     Transaction {
       ..tx,
       withdrawals: [
@@ -2391,4 +2477,483 @@ test deposit_rejects_reward_withdrawal() fail {
       ],
     },
   )
+}
+
+// ## Fill: operator, expiry, validity width
+
+test fill_rejects_without_operator() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  fill(params(), wiring, Transaction { ..tx, extra_signatories: [] })
+}
+
+/// With Settings, its operator replaces the parameter's.
+test fill_rejects_params_operator_when_settings_differ() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(admin_params(), old, new, Senior, 1_000_000_000)
+  let current: Data = StoredSettings {
+    vault: VaultSettings {
+      deposits_paused: False,
+      adapters: [],
+      wind_down: False,
+      stake_pool: #"00000000000000000000000000000000000000000000000000000000",
+      operator: VerificationKey(
+        #"66666666666666666666666666666666666666666666666666666666",
+      ),
+    },
+  }
+  let settings = Input {
+    ..settings_ref(False, False),
+    output: Output {
+      ..settings_ref(False, False).output,
+      datum: InlineDatum(
+        SettingsDatum { current, next: None, next_apply: None },
+      ),
+    },
+  }
+  fill(
+    admin_params(),
+    wiring,
+    Transaction { ..tx, reference_inputs: [settings, ..empty_queue_refs()] },
+  )
+}
+
+test fill_rejects_expired_order() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  expect [state, _] = tx.inputs
+  let expired = order_input(order_of(Senior, now + 60_000), 1_000_000_000, 0)
+  fill(params(), wiring, Transaction { ..tx, inputs: [state, expired] })
+}
+
+test fill_rejects_wide_validity() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  fill(
+    params(),
+    wiring,
+    Transaction { ..tx, validity_range: interval.between(now, now + 600_001) },
+  )
+}
+
+test fill_two_orders_priced_in_order() {
+  // Junior 400/400 at par: 100 then 50 buy 100 and 50 shares.
+  let old = fresh_state()
+  let new = VaultState {
+    ..old,
+    junior_shares: 550_000_000,
+    junior_value: 550_000_000,
+  }
+  let tx = Transaction {
+    ..logic_tx(),
+    inputs: [
+      state_input(params(), old),
+      order_input(order_of(Junior, maturity), 100_000_000, 0),
+      order_input(order_of(Junior, maturity), 50_000_000, 1),
+    ],
+    reference_inputs: empty_queue_refs(),
+    outputs: [
+      state_output(params(), new),
+      share_output(Junior, 100_000_000),
+      share_output(Junior, 50_000_000),
+    ],
+    mint: assets.from_asset(wiring.own, junior_token_name, 150_000_000)
+      |> assets.add(wiring.own, order_token_name, -2),
+    extra_signatories: [operator_key],
+  }
+  fill(params(), wiring, tx)
+}
+
+test fill_rejects_share_output_to_someone_else() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  expect [state, shares] = tx.outputs
+  fill(
+    params(),
+    wiring,
+    Transaction { ..tx, outputs: [state, Output { ..shares, address: owner }] },
+  )
+}
+
+// ## Fill: paying the queue
+
+/// A junior Fill of 100 that also pays seniors a and b, from
+/// `funded_state()`: senior 1,000 -> 700, junior 400 -> 500.
+fn fill_paying_seniors() -> Transaction {
+  let final = VaultState {
+    ..seniors_paid(),
+    junior_shares: 500_000_000,
+    junior_value: 500_000_000,
+  }
+  let tx = settle_tx(
+    funded_state(),
+    final,
+    senior_root(),
+    two_seniors(),
+    [200_000_000, 100_000_000],
+  )
+  Transaction {
+    ..tx,
+    inputs: list.concat(
+      tx.inputs,
+      [order_input(order_of(Junior, maturity), 100_000_000, 0)],
+    ),
+    reference_inputs: [genesis_ref(), ..tx.reference_inputs],
+    outputs: list.concat(tx.outputs, [share_output(Junior, 100_000_000)]),
+    mint: assets.merge(
+      tx.mint,
+      assets.from_asset(wiring.own, junior_token_name, 100_000_000)
+        |> assets.add(wiring.own, order_token_name, -1),
+    ),
+    extra_signatories: [operator_key],
+  }
+}
+
+test fill_pays_payable_seniors() {
+  validate(params(), wiring, Fill, fill_paying_seniors())
+}
+
+/// Paying only a while b is payable, with `fill_batch` 3, stops early.
+test fill_rejects_stopping_before_a_payable_entry() fail {
+  expect [a, b] = two_seniors()
+  let a_only = relink(a, link_to(b))
+  let final = VaultState {
+    ..funded_state(),
+    senior_shares: 800_000_000,
+    senior_value: 800_000_000,
+    junior_shares: 500_000_000,
+    junior_value: 500_000_000,
+  }
+  let tx = settle_tx(
+    funded_state(),
+    final,
+    senior_root(),
+    [a_only],
+    [200_000_000],
+  )
+  let tx = Transaction {
+    ..tx,
+    inputs: list.concat(
+      tx.inputs,
+      [order_input(order_of(Junior, maturity), 100_000_000, 0)],
+    ),
+    reference_inputs: [genesis_ref(), queue_input(b, 6), ..tx.reference_inputs],
+    outputs: list.concat(tx.outputs, [share_output(Junior, 100_000_000)]),
+    mint: assets.merge(
+      tx.mint,
+      assets.from_asset(wiring.own, junior_token_name, 100_000_000)
+        |> assets.add(wiring.own, order_token_name, -1),
+    ),
+    extra_signatories: [operator_key],
+  }
+  validate(params(), wiring, Fill, tx)
+}
+
+/// The same early stop is allowed when `fill_batch` is reached.
+test fill_stops_at_fill_batch() {
+  expect [a, b] = two_seniors()
+  let a_only = relink(a, link_to(b))
+  let final = VaultState {
+    ..funded_state(),
+    senior_shares: 800_000_000,
+    senior_value: 800_000_000,
+    junior_shares: 500_000_000,
+    junior_value: 500_000_000,
+  }
+  let tx = settle_tx(
+    funded_state(),
+    final,
+    senior_root(),
+    [a_only],
+    [200_000_000],
+  )
+  let tx = Transaction {
+    ..tx,
+    inputs: list.concat(
+      tx.inputs,
+      [order_input(order_of(Junior, maturity), 100_000_000, 0)],
+    ),
+    reference_inputs: [genesis_ref(), ..tx.reference_inputs],
+    outputs: list.concat(tx.outputs, [share_output(Junior, 100_000_000)]),
+    mint: assets.merge(
+      tx.mint,
+      assets.from_asset(wiring.own, junior_token_name, 100_000_000)
+        |> assets.add(wiring.own, order_token_name, -1),
+    ),
+    extra_signatories: [operator_key],
+  }
+  validate(VaultParams { ..params(), fill_batch: 1 }, wiring, Fill, tx)
+}
+
+/// A Fill paying nothing while the senior head is payable.
+fn fill_skipping_senior(from: Int) -> Transaction {
+  let (old, new) = senior_deposit()
+  let old = VaultState { ..old, sponsor_locked: 100_000_000 }
+  let new = VaultState { ..new, sponsor_locked: 100_000_000 }
+  expect [a, _] = two_seniors()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  Transaction {
+    ..tx,
+    validity_range: interval.between(from, from + 60_000),
+    reference_inputs: [
+      genesis_ref(),
+      queue_input(senior_root(), 7),
+      queue_input(a, 6),
+      queue_input(empty_root(Junior), 8),
+    ],
+  }
+}
+
+test fill_rejects_skipping_payable_senior() fail {
+  validate(params(), wiring, Fill, fill_skipping_senior(settle_from))
+}
+
+/// a was requested at `t_a`; before `t_a + admit_delay` it is not
+/// payable, so the Fill may pay nothing.
+test fill_may_skip_too_young_senior() {
+  validate(params(), wiring, Fill, fill_skipping_senior(now))
+}
+
+/// A senior Fill of 100 that also pays junior c (senior list empty).
+fn fill_paying_junior() -> Transaction {
+  let (old, _, root, c) = junior_pending()
+  let final = VaultState {
+    ..old,
+    senior_shares: 1_100_000_000,
+    senior_value: 1_100_000_000,
+    junior_shares: 350_000_000,
+    junior_value: 350_000_000,
+  }
+  let tx = after_notice(settle_tx(old, final, root, [c], [50_000_000]), c)
+  Transaction {
+    ..tx,
+    inputs: list.concat(
+      tx.inputs,
+      [order_input(order_of(Senior, maturity), 100_000_000, 0)],
+    ),
+    reference_inputs: [genesis_ref(), ..tx.reference_inputs],
+    outputs: list.concat(tx.outputs, [share_output(Senior, 100_000_000)]),
+    mint: assets.merge(
+      tx.mint,
+      assets.from_asset(wiring.own, senior_token_name, 100_000_000)
+        |> assets.add(wiring.own, order_token_name, -1),
+    ),
+    extra_signatories: [operator_key],
+  }
+}
+
+test fill_pays_payable_junior() {
+  validate(params(), wiring, Fill, fill_paying_junior())
+}
+
+test fill_rejects_paying_junior_while_senior_pending() fail {
+  let tx = fill_paying_junior()
+  validate(
+    params(),
+    wiring,
+    Fill,
+    Transaction {
+      ..tx,
+      reference_inputs: [genesis_ref(), queue_input(senior_root(), 9)],
+    },
+  )
+}
+
+// ## PlaceOrder
+
+fn place_order_tx() -> Transaction {
+  Transaction {
+    ..logic_tx(),
+    outputs: [order_output(order_of(Senior, maturity), 100_000_000)],
+    mint: assets.from_asset(wiring.own, order_token_name, 1),
+  }
+}
+
+test place_order_accepted() {
+  validate(params(), wiring, PlaceOrder, place_order_tx())
+}
+
+test place_order_rejects_spending_vault_utxo() fail {
+  validate(
+    params(),
+    wiring,
+    PlaceOrder,
+    Transaction {
+      ..place_order_tx(),
+      inputs: [state_input(params(), funded_state())],
+    },
+  )
+}
+
+test place_order_rejects_zero_amount() fail {
+  validate(
+    params(),
+    wiring,
+    PlaceOrder,
+    Transaction {
+      ..place_order_tx(),
+      outputs: [order_output(order_of(Senior, maturity), 0)],
+    },
+  )
+}
+
+test place_order_rejects_extra_token() fail {
+  let tx = place_order_tx()
+  expect [o] = tx.outputs
+  let o = Output { ..o, value: assets.add(o.value, #"0101", "x", 1) }
+  validate(params(), wiring, PlaceOrder, Transaction { ..tx, outputs: [o] })
+}
+
+test place_order_rejects_unpayable_owner() fail {
+  let bad = Address {
+    payment_credential: VerificationKey(#"01"),
+    stake_credential: None,
+  }
+  let order = DepositOrder { ..order_of(Senior, maturity), owner: bad }
+  validate(
+    params(),
+    wiring,
+    PlaceOrder,
+    Transaction {
+      ..place_order_tx(),
+      outputs: [order_output(order, 100_000_000)],
+    },
+  )
+}
+
+test place_order_rejects_two_order_tokens() fail {
+  validate(
+    params(),
+    wiring,
+    PlaceOrder,
+    Transaction {
+      ..place_order_tx(),
+      mint: assets.from_asset(wiring.own, order_token_name, 2),
+    },
+  )
+}
+
+// ## Cancel
+
+fn cancel_tx() -> Transaction {
+  Transaction {
+    ..logic_tx(),
+    inputs: [order_input(order_of(Senior, maturity), 100_000_000, 0)],
+    outputs: [
+      Output {
+        address: depositor,
+        value: assets.from_lovelace(102_000_000),
+        datum: NoDatum,
+        reference_script: None,
+      },
+    ],
+    mint: assets.from_asset(wiring.own, order_token_name, -1),
+    extra_signatories: [depositor_key],
+  }
+}
+
+test cancel_by_owner() {
+  validate(params(), wiring, Cancel, cancel_tx())
+}
+
+test cancel_rejects_unsigned_before_expiry() fail {
+  validate(
+    params(),
+    wiring,
+    Cancel,
+    Transaction { ..cancel_tx(), extra_signatories: [] },
+  )
+}
+
+test cancel_by_anyone_from_expiry() {
+  validate(
+    params(),
+    wiring,
+    Cancel,
+    Transaction {
+      ..cancel_tx(),
+      extra_signatories: [],
+      validity_range: interval.between(maturity, maturity + 60_000),
+    },
+  )
+}
+
+test cancel_rejects_short_refund() fail {
+  let tx = cancel_tx()
+  expect [refund] = tx.outputs
+  let refund = Output { ..refund, value: assets.from_lovelace(101_999_999) }
+  validate(params(), wiring, Cancel, Transaction { ..tx, outputs: [refund] })
+}
+
+test cancel_rejects_refund_elsewhere() fail {
+  let tx = cancel_tx()
+  expect [refund] = tx.outputs
+  let refund = Output { ..refund, address: owner }
+  validate(params(), wiring, Cancel, Transaction { ..tx, outputs: [refund] })
+}
+
+test cancel_rejects_two_orders() fail {
+  let tx = cancel_tx()
+  validate(
+    params(),
+    wiring,
+    Cancel,
+    Transaction {
+      ..tx,
+      inputs: list.concat(
+        tx.inputs,
+        [order_input(order_of(Senior, maturity), 100_000_000, 1)],
+      ),
+    },
+  )
+}
+
+// ## No other action spends an order
+
+fn with_order(tx: Transaction) -> Transaction {
+  Transaction {
+    ..tx,
+    inputs: list.concat(
+      tx.inputs,
+      [order_input(order_of(Senior, maturity), 100_000_000, 5)],
+    ),
+  }
+}
+
+test settle_rejects_spending_order() fail {
+  validate_settle(Senior, with_order(settle_seniors()))
+}
+
+test admit_rejects_spending_order() fail {
+  validate_admit(
+    Senior,
+    with_order(admit_tx(empty_root(Senior), [unlinked_a()])),
+  )
+}
+
+test wind_down_rejects_spending_order() fail {
+  validate(
+    params(),
+    wiring,
+    WindDown,
+    with_order(wind_down_tx(params(), maturity + 1)),
+  )
+}
+
+test release_rejects_spending_order() fail {
+  validate(params(), wiring, Release, with_order(release_tx(wound_down())))
+}
+
+test close_rejects_spending_order() fail {
+  validate(params(), wiring, Close, with_order(close_tx(closed_book())))
+}
+
+test harvest_rejects_spending_order() fail {
+  validate_harvest(
+    with_order(harvest_tx(funded_state(), 8_000_000, 2_000_000, 10_000_000)),
+  )
+}
+
+test request_rejects_spending_order() fail {
+  validate_request(Senior, with_order(senior_request()))
 }

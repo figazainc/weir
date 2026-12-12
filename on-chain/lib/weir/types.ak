@@ -47,10 +47,14 @@ pub const senior_token_name: AssetName = "senior"
 pub const junior_token_name: AssetName = "junior"
 
 /// Genesis marker (policy: `vault`). Minted once by Create into a UTxO
-/// no transition may spend. Deposit reads it, proving Create ran: a
-/// state NFT minted elsewhere and moved to the vault address has no
-/// genesis marker (review finding F4).
+/// only Close spends. Fill reads it, proving Create ran: a state NFT
+/// minted elsewhere and moved to the vault address has no genesis
+/// marker.
 pub const genesis_token_name: AssetName = "genesis"
+
+/// Token on each deposit order UTxO (policy: `vault`). Fungible: orders
+/// are not ordered, so they need no identity.
+pub const order_token_name: AssetName = "order"
 
 /// Prefix of queue root token names (policy: `vault`): `root` and a
 /// tranche byte (0 senior, 1 junior). 5 bytes.
@@ -87,6 +91,11 @@ pub type VaultParams {
   admit_delay: Int,
   /// Widest validity range accepted on a request transaction.
   max_validity_width: Int,
+  /// Who may fill deposit orders. Settings' `operator` replaces it when
+  /// the vault has Settings.
+  operator: Credential,
+  /// Queue entries a Fill must pay, when that many are payable.
+  fill_batch: Int,
 }
 
 /// True when every parameter is in range. Checked by the Create
@@ -99,6 +108,8 @@ pub fn params_are_valid(params: VaultParams) -> Bool {
     params.junior_notice >= 0,
     params.admit_delay >= 0,
     params.max_validity_width > 0,
+    params.fill_batch > 0,
+    is_hash28_credential(params.operator),
     adapters_are_valid(params.adapters),
   }
 }
@@ -289,7 +300,9 @@ pub type VaultState {
 /// Redeemer of the `vault` withdraw handler (`vault_logic`).
 pub type VaultAction {
   Create
-  Deposit { tranche: Tranche }
+  /// The operator fills deposit orders into the state: mints shares to
+  /// each order's owner and burns its order token.
+  Fill
   /// Creates an unlinked node keyed by `seed`, which the transaction
   /// must spend.
   Request { tranche: Tranche, seed: OutputReference }
@@ -309,6 +322,25 @@ pub type VaultAction {
   /// Withdraws the `vault_stake` reward balance into the reserve; the
   /// yield script splits it between tranches.
   Harvest
+  /// Locks a deposit in an order UTxO for the operator to fill.
+  PlaceOrder
+  /// Returns an unfilled order to its owner, who must authorize it.
+  Cancel
+}
+
+/// Datum of a deposit order UTxO at the vault address. The amount is
+/// the order's value of the vault asset, less `min_utxo` in an ADA
+/// vault.
+pub type DepositOrder {
+  /// Receives the shares (or the refund) and authorizes Cancel with
+  /// its payment credential.
+  owner: Address,
+  tranche: Tranche,
+  /// The owner's lovelace in the order UTxO, returned with the shares.
+  min_utxo: Int,
+  /// Fill only before this time. From it on, anyone may cancel, so an
+  /// order the operator never fills is always returned.
+  expires_at: Int,
 }
 
 /// One lending adapter a vault may use. Fixed in `VaultParams`.
@@ -338,6 +370,8 @@ pub type VaultSettings {
   /// Latched by the vault when first seen. Irreversible.
   wind_down: Bool,
   stake_pool: StakePoolId,
+  /// Who may fill deposit orders.
+  operator: Credential,
 }
 
 /// The value stored in the Settings datum's `current` field.
@@ -367,6 +401,10 @@ fn valid_params() -> VaultParams {
     junior_notice: 604_800_000,
     max_validity_width: 600_000,
     admit_delay: 300_000,
+    operator: VerificationKey(
+      #"44444444444444444444444444444444444444444444444444444444",
+    ),
+    fill_batch: 3,
   }
 }
 
@@ -486,6 +524,7 @@ test stored_settings_is_single_field_constr() {
       adapters: [],
       wind_down: False,
       stake_pool: #"00",
+      operator: VerificationKey(#"00"),
     },
   }
   typed.validate_datum(stored)
@@ -505,9 +544,12 @@ test stored_settings_cbor_matches_off_chain() {
       ],
       wind_down: False,
       stake_pool: #"33333333333333333333333333333333333333333333333333333333",
+      operator: VerificationKey(
+        #"44444444444444444444444444444444444444444444444444444444",
+      ),
     },
   }
-  cbor.serialise(stored) == #"d8799fd8799fd87a809fd8799f581c111111111111111111111111111111111111111111111111111111111a3b9aca00ffffd87980581c33333333333333333333333333333333333333333333333333333333ffff"
+  cbor.serialise(stored) == #"d8799fd8799fd87a809fd8799f581c111111111111111111111111111111111111111111111111111111111a3b9aca00ffffd87980581c33333333333333333333333333333333333333333333333333333333d8799f581c44444444444444444444444444444444444444444444444444444444ffffff"
 }
 
 /// Shared fixture: off-chain `*Action` redeemers must encode the same
@@ -516,12 +558,15 @@ test vault_action_cbor_matches_off_chain() {
   let encode = fn(a: VaultAction) { cbor.serialise(a) }
   and {
     encode(Create) == #"d87980",
-    encode(Deposit { tranche: Junior }) == #"d87a9fd87a80ff",
+    encode(Fill) == #"d87a80",
     encode(Admit { tranche: Senior }) == #"d87c9fd87980ff",
     encode(Settle { tranche: Junior }) == #"d87d9fd87a80ff",
     encode(WindDown) == #"d87e80",
     encode(Release) == #"d87f80",
     encode(Close) == #"d9050080",
+    encode(Harvest) == #"d9050180",
+    encode(PlaceOrder) == #"d9050280",
+    encode(Cancel) == #"d9050380",
   }
 }
 
@@ -529,7 +574,7 @@ test vault_action_cbor_matches_off_chain() {
 /// bytes (`off-chain/src/vault.test.ts`). Catches field-order drift.
 test vault_params_cbor_matches_off_chain() {
   let p: Data = valid_params()
-  cbor.serialise(p) == #"d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff"
+  cbor.serialise(p) == #"d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff03ff"
 }
 
 /// Shared fixture: off-chain `queueNodeKey` and `queueRootName` must

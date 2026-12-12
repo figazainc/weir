@@ -18,6 +18,8 @@ import {
   type UTxO,
 } from "@meshsdk/core";
 import {
+  type Credential,
+  credentialToData,
   applyParts,
   launchParts,
   proposalTiming,
@@ -90,6 +92,8 @@ export type VaultSettings = {
   windDown: boolean;
   /** Stake pool id (hex). */
   stakePool: string;
+  /** Who may fill deposit orders. */
+  operator: Credential;
 };
 
 /**
@@ -176,6 +180,7 @@ export function storedSettingsData(settings: VaultSettings): Data {
     adapters,
     boolData(settings.windDown),
     settings.stakePool,
+    credentialToData(settings.operator),
   ]);
   return mConStr0([vault]);
 }
@@ -229,7 +234,7 @@ function expectInt(value: PlutusJson | undefined): bigint {
 
 function decodeStoredSettings(value: PlutusJson | undefined): VaultSettings {
   const [vault] = expectConstr(value, 0, 1);
-  const [paused, adapters, windDown, stakePool] = expectConstr(vault, 0, 4);
+  const [paused, adapters, windDown, stakePool, operator] = expectConstr(vault, 0, 5);
   if (!Array.isArray(adapters?.list)) throw new Error("Settings value: expected a list");
   return {
     depositsPaused: expectBool(paused),
@@ -239,7 +244,15 @@ function decodeStoredSettings(value: PlutusJson | undefined): VaultSettings {
     }),
     windDown: expectBool(windDown),
     stakePool: expectBytes(stakePool),
+    operator: decodeCredential(operator),
   };
+}
+
+/** Plutus `Credential`: `Constr 0 [hash]` a key, `Constr 1 [hash]` a script. */
+export function decodeCredential(value: PlutusJson | undefined): Credential {
+  const kind = constrIndex(value) === 0 ? "key" : "script";
+  const [hash] = expectConstr(value, kind === "key" ? 0 : 1, 1);
+  return { kind, hash: expectBytes(hash) };
 }
 
 /** Plutus `Option`: `Constr 0 [x]` is Some(x), `Constr 1 []` is None. */

@@ -16,7 +16,9 @@ import {
   harvestAction,
   yieldScriptHash,
   yieldSeniorShare,
-  depositAction,
+  cancelAction,
+  fillAction,
+  placeOrderAction,
   releaseAction,
   settleAction,
   windDownAction,
@@ -55,6 +57,8 @@ const PARAMS: VaultParams = {
   juniorNotice: 604_800_000n,
   maxValidityWidth: 600_000n,
   admitDelay: 300_000n,
+  operator: { kind: "key", hash: "44".repeat(28) },
+  fillBatch: 3n,
 };
 
 const SPONSOR = new MeshWallet({
@@ -165,22 +169,26 @@ describe("vault off-chain", () => {
     const enc = (d: Data) => serializeData(d, "Mesh");
     expect([
       enc(createAction()),
-      enc(depositAction("junior")),
+      enc(fillAction()),
       enc(admitAction("senior")),
       enc(settleAction("junior")),
       enc(windDownAction()),
       enc(releaseAction()),
       enc(closeAction()),
       enc(harvestAction()),
+      enc(placeOrderAction()),
+      enc(cancelAction()),
     ]).toEqual([
       "d87980",
-      "d87a9fd87a80ff",
+      "d87a80",
       "d87c9fd87980ff",
       "d87d9fd87a80ff",
       "d87e80",
       "d87f80",
       "d9050080",
       "d9050180",
+      "d9050280",
+      "d9050380",
     ]);
   });
 
@@ -192,7 +200,7 @@ describe("vault off-chain", () => {
       adapters: [{ adapterHash: "11".repeat(28), stateNftPolicy: "22".repeat(28), cap: 1_000_000_000n }],
     };
     expect(serializeData(vaultParamsData(params), "Mesh")).toBe(
-      "d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff",
+      "d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0d8799f581c44444444444444444444444444444444444444444444444444444444ff03ff",
     );
   });
 

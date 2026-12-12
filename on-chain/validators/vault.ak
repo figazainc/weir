@@ -9,7 +9,7 @@
 //// - publish only accepts registering the withdraw-0 credential.
 
 use aiken/crypto.{ScriptHash}
-use cardano/address.{Credential, Script}
+use cardano/address.{Credential, Script, VerificationKey}
 use cardano/assets.{PolicyId}
 use cardano/certificate.{Certificate}
 use cardano/transaction.{OutputReference, Transaction}
@@ -72,6 +72,10 @@ fn test_params() -> VaultParams {
     junior_notice: 0,
     max_validity_width: 600_000,
     admit_delay: 300_000,
+    operator: VerificationKey(
+      #"44444444444444444444444444444444444444444444444444444444",
+    ),
+    fill_batch: 3,
   }
 }
 

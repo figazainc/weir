@@ -5,6 +5,7 @@ import { config as loadDotenv } from "dotenv";
 import {
   type BuiltTx,
   certificate,
+  deserializeAddress,
   deserializePoolId,
   TxBuilder,
   MeshWallet,
@@ -18,8 +19,11 @@ import { chainTime } from "./settings.js";
 import {
   admitNodes,
   closeVault,
+  cancelOrder,
   createVault,
-  depositToVault,
+  fillOrders,
+  placeOrder,
+  readOrders,
   payableFrom,
   LOVELACE,
   readQueue,
@@ -39,10 +43,11 @@ import {
 
 // Lifecycle stages 1, 3 and 4 (docs/lifecycle.txt) on a Yaci devnet:
 // register the vault's withdraw-0 credential, Create with a 100 ADA
-// sponsor lock, deposit 300 junior and 1,000 senior, see a 700 senior
-// deposit rejected by the 20% junior floor, request two seniors and a
-// junior (unlinked nodes), admit them, settle the seniors in one batch,
-// then the junior.
+// sponsor lock, deposit 300 junior and 1,000 senior (orders the
+// operator fills), see a 700 senior fill rejected by the 20% junior
+// floor and its order cancelled, request two seniors and a junior
+// (unlinked nodes), admit them, pay the seniors in one Fill, then
+// settle the junior.
 // Runs only with INDEXER_URL set and a bundled blueprint; skips
 // otherwise.
 
@@ -73,6 +78,25 @@ async function submit(built: BuiltTx, provider: YaciProvider): Promise<void> {
   }
   await waitForTx(provider, built.txHash);
 }
+
+type DepositInput = Parameters<typeof fillOrders>[0];
+
+/** Place an order and fill it as the operator (the same wallet). */
+async function deposit(
+  input: DepositInput,
+  tranche: "senior" | "junior",
+  amount: bigint,
+) {
+  const placed = await placeOrder({ ...input, tranche, amount });
+  await submit(placed.built, input.provider as YaciProvider);
+  const { built, filled, paid } = await fillOrders(input);
+  return { built, shares: filled[0]!.shares, paid };
+}
+
+const keyOf = (address: string) => ({
+  kind: "key" as const,
+  hash: deserializeAddress(address).pubKeyHash,
+});
 
 async function fundedWallet(provider: YaciProvider, ada: string[]) {
   const brewed = MeshWallet.brew();
@@ -147,6 +171,8 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         juniorNotice: 0n,
         maxValidityWidth: 60_000n,
         admitDelay: 0n,
+        operator: keyOf(depositor.address),
+        fillBatch: 3n,
       },
       stakePool: DEVNET_POOL,
       juniorBonusBps: 2_000n,
@@ -183,20 +209,12 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     );
     expect(account.poolId).toBeDefined();
 
-    const deposit = (tranche: "senior" | "junior", ada: bigint) =>
-      depositToVault({
-        ...asDepositor,
-        scripts,
-        params: config.params,
-        tranche,
-        amount: ada * ADA,
-      });
-
-    const junior = await deposit("junior", 300n);
+    const fillOpts = { ...asDepositor, scripts, params: config.params };
+    const junior = await deposit(fillOpts, "junior", 300n * ADA);
     expect(junior.shares).toBe(300n * ADA);
     await submit(junior.built, provider);
 
-    const senior = await deposit("senior", 1_000n);
+    const senior = await deposit(fillOpts, "senior", 1_000n * ADA);
     await submit(senior.built, provider);
 
     const state = (await readVault(provider, scripts, 0))!.state;
@@ -214,8 +232,16 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
     expect(held).toBe(senior.shares);
 
-    // 400 / 2,100 = 19% < 20%: the validator rejects it at evaluation.
-    await expect(deposit("senior", 700n)).rejects.toThrow();
+    // 400 / 2,100 = 19% < 20%: the validator rejects the fill at
+    // evaluation. The order stays until its owner cancels it.
+    await expect(deposit(fillOpts, "senior", 700n * ADA)).rejects.toThrow();
+    const [left] = await readOrders(provider, scripts, config.params, 0);
+    expect(left!.amount).toBe(700n * ADA);
+    await submit(
+      await cancelOrder({ ...asDepositor, scripts, item: left! }),
+      provider,
+    );
+    expect(await readOrders(provider, scripts, config.params, 0)).toEqual([]);
 
     // Payouts go to a fresh, unfunded address so they are easy to count.
     const payee = await (
@@ -275,11 +301,12 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     // A node is payable once `inserted_at + admit_delay` has passed;
     // `inserted_at` is the request's validity upper bound.
     await waitUntil(provider, payableFrom(config.params, s1));
+    // A 10 ADA junior Fill must also pay both payable seniors.
     const settleOpts = { ...asDepositor, scripts, params: config.params };
-    const seniors = await settleQueue(settleOpts);
+    const seniors = await deposit(fillOpts, "junior", 10n * ADA);
     expect(seniors.paid.map((e) => e.shares)).toEqual([200n * ADA, 100n * ADA]);
     expect(seniors.paid.every((e) => e.tranche === "senior")).toBe(true);
-    expect(seniors.amounts).toEqual([200n * ADA, 100n * ADA]);
+    console.log("FILL+2 PAYOUTS fee", String(seniors.built.fee));
     await submit(seniors.built, provider);
 
     await waitUntil(provider, payableFrom(config.params, j0));
@@ -291,8 +318,8 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     expect(settled).toMatchObject({
       seniorShares: 700n * ADA,
       seniorValue: 700n * ADA,
-      juniorShares: 350n * ADA,
-      juniorValue: 350n * ADA,
+      juniorShares: 360n * ADA,
+      juniorValue: 360n * ADA,
     });
     expect(await view("senior")).toEqual({ linked: [], unlinked: [] });
     expect(await view("junior")).toEqual({ linked: [], unlinked: [] });
@@ -342,6 +369,8 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         juniorNotice: 0n,
         maxValidityWidth: 60_000n,
         admitDelay: 0n,
+        operator: keyOf(depositor.address),
+        fillBatch: 3n,
       },
       stakePool: DEVNET_POOL,
       juniorBonusBps: 2_000n,
@@ -400,7 +429,7 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       0n,
     );
     for (const [tranche, ada] of [["junior", 100n], ["senior", 200n]] as const) {
-      const d = await depositToVault({ ...opts, tranche, amount: ada * ADA });
+      const d = await deposit(opts, tranche, ada * ADA);
       await submit(d.built, provider);
     }
 
