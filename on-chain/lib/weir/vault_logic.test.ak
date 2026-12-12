@@ -2366,6 +2366,22 @@ test close_without_deposit_keeps_registration() {
   )
 }
 
+/// The deposit is not the sponsor's: deregistering would hand its
+/// refund to whoever builds Close.
+test close_without_deposit_rejects_deregistration() fail {
+  let state = VaultState { ..closed_book(), stake_deposit: 0 }
+  let tx = close_tx(state)
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      outputs: [close_payment(lovelace_in(tx.inputs) + final_rewards)],
+    },
+  )
+}
+
 // ## Harvest
 
 const yield_script = #"9999999999999999999999999999999999999999999999999999abcd"

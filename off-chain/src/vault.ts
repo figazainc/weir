@@ -386,9 +386,7 @@ export function vaultScripts(
     config.stakePool,
   ]);
   const stakeHash = resolveScriptHash(stake.code, stake.version);
-  const yieldScript = applied(blueprint, "pro_rata_yield.withdraw", [
-    config.juniorBonusBps,
-  ]);
+  const yieldScript = yieldScriptFor(blueprint, config.juniorBonusBps);
   const yieldHash = resolveScriptHash(yieldScript.code, yieldScript.version);
   if (config.params.yieldScript !== yieldHash)
     throw new Error(
@@ -444,14 +442,27 @@ export function vaultScripts(
   };
 }
 
+/**
+ * `pro_rata_yield(junior_bonus_bps)`. Out of `0..=10_000` the script
+ * rejects every split, so every gainful Recall would fail and exits
+ * waiting on one would stall. The vault cannot check this on-chain
+ * (spec *Parameters*), so it is refused here.
+ */
+function yieldScriptFor(
+  blueprint: Blueprint,
+  juniorBonusBps: bigint,
+): PlutusScript {
+  if (juniorBonusBps < 0n || juniorBonusBps > 10_000n)
+    throw new Error("juniorBonusBps must be in 0..=10_000");
+  return applied(blueprint, "pro_rata_yield.withdraw", [juniorBonusBps]);
+}
+
 /** The yield script hash a vault's `params.yieldScript` must hold. */
 export function yieldScriptHash(
   blueprint: Blueprint,
   juniorBonusBps: bigint,
 ): string {
-  const script = applied(blueprint, "pro_rata_yield.withdraw", [
-    juniorBonusBps,
-  ]);
+  const script = yieldScriptFor(blueprint, juniorBonusBps);
   return resolveScriptHash(script.code, script.version);
 }
 

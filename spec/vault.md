@@ -81,7 +81,16 @@ are `vault`'s `VaultParams` (see *Script wiring*).
 Ratios are integers in basis points: 10,000 bps = 100%. Checks
 cross-multiply instead of dividing, so they are exact, e.g.
 `junior_value * 10_000 >= min_junior_bps * total`. Each `*_bps` is
-in `0..=10_000`, checked at creation.
+in `0..=10_000`. Create checks `min_junior_bps` and
+`min_reserve_bps`.
+
+`junior_bonus_bps` and `yield_script` cannot be checked on-chain:
+`vault` knows the yield script only by hash. A yield script that
+rejects every split (e.g. `junior_bonus_bps` out of range) makes
+every gainful Recall fail, so exits waiting on a Recall stall. Both
+are therefore checked when the vault is verified: `yield_script`
+must be `pro_rata_yield` applied to an in-range `junior_bonus_bps`.
+Off-chain script derivation refuses anything else.
 
 The admin credential and the timelock (`apply_delay`) are parameters
 of the Settings instance, not of the vault. The vault still fixes
@@ -545,8 +554,10 @@ Always Abstain in one certificate, and records its deposit in
 Registration needs no witness, so anyone can register `vault_stake`
 (its hash is known before Create) and no script can refuse it. Create
 then only delegates, with `stake_deposit = 0`. That deposit is not
-the sponsor's, and Close leaves it in place. The same holds for the
-other withdraw-0 credentials: registering them early does no harm.
+the sponsor's, and Close leaves it in place: it refuses to deregister
+then, so no Close builder can take the refund. The same holds for
+the other withdraw-0 credentials: registering them early does no
+harm.
 
 Only Harvest and Close accept a withdrawal from `vault_stake`:
 Harvest books it as yield, Close pays it to the sponsor. Every other
@@ -982,7 +993,7 @@ are listed in [`future-work.md`](future-work.md).
     marker.
   - Withdraws `vault_stake`'s remaining rewards `R` (possibly 0); the
     withdrawal is required, so no one can close and strand them.
-  - Deregisters `vault_stake` if `stake_deposit > 0`.
+  - Deregisters `vault_stake` if and only if `stake_deposit > 0`.
   - `outputs[0]` pays `sponsor` at least all their lovelace plus `R`
     plus `stake_deposit`, with no tokens and an inline datum holding
     the state policy. The tag

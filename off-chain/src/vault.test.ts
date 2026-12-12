@@ -290,6 +290,9 @@ describe("vault off-chain", () => {
     expect(() =>
       vaultScripts(bundledBlueprint!, { ...config, juniorBonusBps: 0n }, 0),
     ).toThrow();
+    // A bonus out of range would make every gainful Recall fail.
+    expect(() => yieldScriptHash(bundledBlueprint!, 10_001n)).toThrow();
+    expect(() => yieldScriptHash(bundledBlueprint!, -1n)).toThrow();
     expect(scripts.address).toMatch(/^addr_test1/);
   });
 });

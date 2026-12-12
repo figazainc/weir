@@ -882,9 +882,10 @@ pub fn close(wiring: Wiring, tx: Transaction) -> Bool {
     // The last rewards go to the sponsor: the withdrawal is required
     // (the ledger only accepts the full balance), so no one can close
     // and strand them. A deposit the sponsor paid is refunded too, by
-    // deregistering; one they did not pay is left in place.
+    // deregistering. One they did not pay must stay in place, or the
+    // Close builder could take its refund.
     pairs.has_key(tx.withdrawals, Script(wiring.stake_script)),
-    state.stake_deposit == 0 || list.any(
+    list.any(
       tx.certificates,
       fn(c) {
         when c is {
@@ -894,7 +895,7 @@ pub fn close(wiring: Wiring, tx: Transaction) -> Bool {
           _ -> False
         }
       },
-    ),
+    ) == ( state.stake_deposit > 0 ),
     paid.address == state.sponsor,
     assets.without_lovelace(paid.value) == assets.zero,
     assets.lovelace_of(paid.value) >= lovelace + rewards + state.stake_deposit,
