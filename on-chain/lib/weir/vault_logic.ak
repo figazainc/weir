@@ -10,19 +10,25 @@ use aiken/collection/list
 use aiken/collection/pairs
 use aiken/crypto.{ScriptHash}
 use aiken/interval.{Finite, Interval}
+use aiken/option
 use cardano/address.{Address, Inline, Script}
 use cardano/assets.{Assets, PolicyId}
+use cardano/certificate.{
+  AlwaysAbstain, DelegateBoth, DelegateCredential, RegisterAndDelegateCredential,
+  UnregisterCredential,
+}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
 }
 use weir/settings
 use weir/types.{
-  Admit, Close, Create, Deposit, Junior, QueueElement, QueueEntry, QueueLink,
-  QueueNode, QueueRoot, Release, Request, Senior, Settle, Tranche, VaultAction,
-  VaultParams, VaultState, WindDown, bps_denominator, genesis_token_name,
-  is_payable_address, is_request_time, junior_token_name, params_are_valid,
-  position, queue_end, queue_node_key, queue_node_name, queue_root_name,
-  queue_unlinked, share_token_name, sorts_before, state_token_name,
+  Admit, Close, Create, Deposit, Harvest, Junior, QueueElement, QueueEntry,
+  QueueLink, QueueNode, QueueRoot, Release, Request, Senior, Settle, Tranche,
+  VaultAction, VaultParams, VaultState, WindDown, bps_denominator,
+  genesis_token_name, is_payable_address, is_request_time, junior_token_name,
+  lovelace, params_are_valid, position, queue_end, queue_node_key,
+  queue_node_name, queue_root_name, queue_unlinked, share_token_name,
+  sorts_before, state_token_name,
 }
 
 /// Script hashes the vault logic is wired to. All are parameters of
@@ -53,9 +59,9 @@ pub fn logic_runs(tx: Transaction, own: ScriptHash) -> Bool {
 /// Check `action` against `tx`. Only Create may mint the state NFT and
 /// only Close may burn it; every other transition leaves it alone.
 ///
-/// No transition may withdraw `vault_stake` rewards: they are vault
-/// yield, and only Harvest (not yet built) may credit them to the
-/// reserve. Otherwise any transaction builder could take them.
+/// Only Harvest and Close may withdraw `vault_stake` rewards: Harvest
+/// books them as yield, Close pays the last of them to the sponsor.
+/// Otherwise any transaction builder could take them.
 pub fn validate(
   params: VaultParams,
   wiring: Wiring,
@@ -63,7 +69,10 @@ pub fn validate(
   tx: Transaction,
 ) -> Bool {
   and {
-    !pairs.has_key(tx.withdrawals, Script(wiring.stake_script)),
+    when action is {
+      Harvest | Close -> True
+      _ -> !pairs.has_key(tx.withdrawals, Script(wiring.stake_script))
+    },
     mints(tx, wiring.state_policy) == when action is {
       Create -> [Pair(state_token_name, 1)]
       Close -> [Pair(state_token_name, -1)]
@@ -78,6 +87,7 @@ pub fn validate(
       WindDown -> wind_down(params, wiring, tx)
       Release -> release(params, wiring, tx)
       Close -> close(wiring, tx)
+      Harvest -> harvest(params, wiring, tx)
     },
   }
 }
@@ -111,7 +121,36 @@ pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     state.deployed == [],
     !state.wound_down,
     is_payable_address(state.sponsor),
+    stakes_vault(tx, wiring, state.stake_deposit),
   }
+}
+
+/// Create stakes the vault from the start, voting Always Abstain
+/// (`vault_stake` checks the pool). Either it registers `vault_stake`
+/// and records the deposit, or, if someone else already registered it
+/// (registration needs no witness), it only delegates and records 0:
+/// that deposit is not the sponsor's and is never refunded.
+fn stakes_vault(tx: Transaction, wiring: Wiring, recorded: Int) -> Bool {
+  let own = Script(wiring.stake_script)
+  list.any(
+    tx.certificates,
+    fn(c) {
+      when c is {
+        RegisterAndDelegateCredential {
+          credential,
+          delegate: DelegateBoth { delegate_representative, .. },
+          deposit,
+        } ->
+          credential == own && delegate_representative == AlwaysAbstain && deposit > 0 && deposit == recorded
+        DelegateCredential {
+          credential,
+          delegate: DelegateBoth { delegate_representative, .. },
+        } ->
+          credential == own && delegate_representative == AlwaysAbstain && recorded == 0
+        _ -> False
+      }
+    },
+  )
 }
 
 /// The genesis UTxO: at the vault address, holding the marker and
@@ -303,6 +342,8 @@ pub fn close(wiring: Wiring, tx: Transaction) -> Bool {
     fn(i, sum) { sum + assets.lovelace_of(i.output.value) },
   )
   expect [paid, ..] = tx.outputs
+  let rewards = pairs.get_first(tx.withdrawals, Script(wiring.stake_script))
+    |> option.or_else(0)
   and {
     state.wound_down,
     state.senior_shares == 0,
@@ -321,11 +362,66 @@ pub fn close(wiring: Wiring, tx: Transaction) -> Bool {
       Pair(queue_root_name(Senior), -1),
       Pair(queue_root_name(Junior), -1),
     ],
+    // The last rewards go to the sponsor: the withdrawal is required
+    // (the ledger only accepts the full balance), so no one can close
+    // and strand them. A deposit the sponsor paid is refunded too, by
+    // deregistering; one they did not pay is left in place.
+    pairs.has_key(tx.withdrawals, Script(wiring.stake_script)),
+    state.stake_deposit == 0 || list.any(
+      tx.certificates,
+      fn(c) {
+        when c is {
+          // The refund field is the ledger's: match the credential.
+          UnregisterCredential { credential, .. } ->
+            credential == Script(wiring.stake_script)
+          _ -> False
+        }
+      },
+    ),
     paid.address == state.sponsor,
     assets.without_lovelace(paid.value) == assets.zero,
-    assets.lovelace_of(paid.value) >= lovelace,
+    assets.lovelace_of(paid.value) >= lovelace + rewards + state.stake_deposit,
     paid.datum == InlineDatum(wiring.state_policy),
     paid.reference_script == None,
+  }
+}
+
+// ## Harvest
+
+/// Book the `vault_stake` reward balance as yield. Permissionless. The
+/// ledger only allows withdrawing the full balance. The reserve grows by
+/// exactly that amount; the yield script decides the split, and this
+/// checks what every split must respect: nothing but the two values
+/// changes, neither falls, a tranche with no shares gets nothing.
+///
+/// ADA vaults only: rewards are lovelace, not another vault asset.
+pub fn harvest(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
+  expect [input] = vault_inputs(tx, wiring)
+  expect [output] = vault_outputs(tx, wiring)
+  let old = state_from_input(input, wiring)
+  let new = state_from_output(output, params, wiring)
+  expect Some(rewards) = pairs.get_first(
+    tx.withdrawals,
+    Script(wiring.stake_script),
+  )
+  let senior_gain = new.senior_value - old.senior_value
+  let junior_gain = new.junior_value - old.junior_value
+  and {
+    params.asset == lovelace,
+    rewards > 0,
+    pairs.has_key(tx.withdrawals, Script(params.yield_script)),
+    new == VaultState {
+      ..old,
+      senior_value: new.senior_value,
+      junior_value: new.junior_value,
+    },
+    senior_gain >= 0,
+    junior_gain >= 0,
+    senior_gain + junior_gain == rewards,
+    old.senior_shares + old.junior_shares > 0,
+    old.senior_shares > 0 || senior_gain == 0,
+    old.junior_shares > 0 || junior_gain == 0,
+    mints(tx, wiring.own) == [],
   }
 }
 

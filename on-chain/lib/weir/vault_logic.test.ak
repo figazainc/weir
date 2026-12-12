@@ -6,17 +6,21 @@ use aiken/fuzz
 use aiken/interval
 use cardano/address.{Address, Inline, Script, VerificationKey}
 use cardano/assets
+use cardano/certificate.{
+  AlwaysAbstain, AlwaysNoConfidence, Certificate, DelegateBoth,
+  DelegateCredential, RegisterAndDelegateCredential, UnregisterCredential,
+}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
 }
 use contracts_library/settings/types.{SettingsDatum} as library_types
 use weir/types.{
-  Admit, Close, Deposit, Junior, QueueElement, QueueEntry, QueueLink, QueueNode,
-  QueueRoot, Release, Request, Senior, SettingsNft, Settle, StoredSettings,
-  Tranche, VaultParams, VaultSettings, VaultState, WindDown, genesis_token_name,
-  junior_token_name, lovelace, position, queue_end, queue_node_key,
-  queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
-  share_token_name, state_token_name,
+  Admit, Close, Deposit, Harvest, Junior, QueueElement, QueueEntry, QueueLink,
+  QueueNode, QueueRoot, Release, Request, Senior, SettingsNft, Settle,
+  StoredSettings, Tranche, VaultParams, VaultSettings, VaultState, WindDown,
+  genesis_token_name, junior_token_name, lovelace, position, queue_end,
+  queue_node_key, queue_node_name, queue_root_name, queue_unlinked,
+  senior_token_name, share_token_name, state_token_name,
 }
 use weir/vault_logic.{
   Wiring, create, deposit, junior_floor_holds, payout_for, shares_for_deposit,
@@ -54,7 +58,6 @@ fn params() -> VaultParams {
   VaultParams {
     asset: lovelace,
     min_junior_bps: 2_000,
-    junior_bonus_bps: 2_000,
     min_reserve_bps: 3_000,
     yield_script: #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     adapters: [],
@@ -81,6 +84,7 @@ fn fresh_state() -> VaultState {
     sponsor,
     sponsor_locked: 400_000_000,
     min_utxo: 2_000_000,
+    stake_deposit: 2_000_000,
     wound_down: False,
   }
 }
@@ -132,9 +136,23 @@ fn genesis_ref() -> Input {
   }
 }
 
+const pool = #"33333333333333333333333333333333333333333333333333333333"
+
+fn stake_registration(deposit: Int) -> Certificate {
+  RegisterAndDelegateCredential {
+    credential: Script(wiring.stake_script),
+    delegate: DelegateBoth {
+      stake_pool: pool,
+      delegate_representative: AlwaysAbstain,
+    },
+    deposit,
+  }
+}
+
 fn create_tx(output: Output) -> Transaction {
   Transaction {
     ..logic_tx(),
+    certificates: [stake_registration(2_000_000)],
     outputs: [
       output,
       queue_output(empty_root(Senior)),
@@ -1991,13 +2009,27 @@ fn close_burn() -> assets.Assets {
     |> assets.add(wiring.own, queue_root_name(Junior), -1)
 }
 
+const final_rewards = 3_000_000
+
 fn close_tx(state: VaultState) -> Transaction {
   let inputs = close_inputs(state)
   Transaction {
     ..logic_tx(),
     inputs,
-    outputs: [close_payment(lovelace_in(inputs))],
+    outputs: [
+      close_payment(lovelace_in(inputs) + final_rewards + state.stake_deposit),
+    ],
     mint: close_burn(),
+    withdrawals: [
+      Pair(Script(wiring.own), 0),
+      Pair(Script(wiring.stake_script), final_rewards),
+    ],
+    certificates: [
+      UnregisterCredential {
+        credential: Script(wiring.stake_script),
+        refund: Never,
+      },
+    ],
   }
 }
 
@@ -2081,7 +2113,12 @@ test close_rejects_short_payment() fail {
     params(),
     wiring,
     Close,
-    Transaction { ..tx, outputs: [close_payment(lovelace_in(tx.inputs) - 1)] },
+    Transaction {
+      ..tx,
+      outputs: [
+        close_payment(lovelace_in(tx.inputs) + final_rewards + 2_000_000 - 1),
+      ],
+    },
   )
 }
 
@@ -2089,13 +2126,15 @@ test close_rejects_short_payment() fail {
 /// the same sponsor.
 test close_rejects_untagged_payment() fail {
   let tx = close_tx(closed_book())
-  let paid = Output { ..close_payment(lovelace_in(tx.inputs)), datum: NoDatum }
+  expect [paid] = tx.outputs
+  let paid = Output { ..paid, datum: NoDatum }
   validate(params(), wiring, Close, Transaction { ..tx, outputs: [paid] })
 }
 
 test close_rejects_payment_elsewhere() fail {
   let tx = close_tx(closed_book())
-  let paid = Output { ..close_payment(lovelace_in(tx.inputs)), address: owner }
+  expect [paid] = tx.outputs
+  let paid = Output { ..paid, address: owner }
   validate(params(), wiring, Close, Transaction { ..tx, outputs: [paid] })
 }
 
@@ -2107,6 +2146,249 @@ test settle_rejects_state_burn() fail {
     Transaction {
       ..tx,
       mint: assets.add(tx.mint, wiring.state_policy, state_token_name, -1),
+    },
+  )
+}
+
+test create_rejects_without_stake_registration() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  create(params(), wiring, Transaction { ..tx, certificates: [] })
+}
+
+test create_rejects_wrong_recorded_deposit() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, certificates: [stake_registration(1_000_000)] },
+  )
+}
+
+test create_rejects_vote_to_other_drep() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  let cert = RegisterAndDelegateCredential {
+    credential: Script(wiring.stake_script),
+    delegate: DelegateBoth {
+      stake_pool: pool,
+      delegate_representative: AlwaysNoConfidence,
+    },
+    deposit: 2_000_000,
+  }
+  create(params(), wiring, Transaction { ..tx, certificates: [cert] })
+}
+
+test close_rejects_without_deregistration() fail {
+  let tx = close_tx(closed_book())
+  validate(params(), wiring, Close, Transaction { ..tx, certificates: [] })
+}
+
+/// The last rewards and the stake deposit belong to the sponsor.
+test close_rejects_payment_without_rewards() fail {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      outputs: [close_payment(lovelace_in(tx.inputs) + 2_000_000)],
+    },
+  )
+}
+
+test close_with_no_rewards_left() {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      outputs: [close_payment(lovelace_in(tx.inputs) + 2_000_000)],
+      withdrawals: [
+        Pair(Script(wiring.own), 0),
+        Pair(Script(wiring.stake_script), 0),
+      ],
+    },
+  )
+}
+
+/// Closing without withdrawing would strand the sponsor's last rewards.
+test close_rejects_without_reward_withdrawal() fail {
+  let tx = close_tx(closed_book())
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      outputs: [close_payment(lovelace_in(tx.inputs) + 2_000_000)],
+      withdrawals: [Pair(Script(wiring.own), 0)],
+    },
+  )
+}
+
+// ### Pre-registered `vault_stake` (someone registered it first)
+
+fn delegation_only() -> Certificate {
+  DelegateCredential {
+    credential: Script(wiring.stake_script),
+    delegate: DelegateBoth {
+      stake_pool: pool,
+      delegate_representative: AlwaysAbstain,
+    },
+  }
+}
+
+test create_delegates_a_preregistered_stake() {
+  let state = VaultState { ..fresh_state(), stake_deposit: 0 }
+  let tx = create_tx(state_output(params(), state))
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, certificates: [delegation_only()] },
+  )
+}
+
+/// A deposit the sponsor did not pay must not be recorded as theirs.
+test create_rejects_recorded_deposit_without_registration() fail {
+  let tx = create_tx(state_output(params(), fresh_state()))
+  create(
+    params(),
+    wiring,
+    Transaction { ..tx, certificates: [delegation_only()] },
+  )
+}
+
+test close_without_deposit_keeps_registration() {
+  let state = VaultState { ..closed_book(), stake_deposit: 0 }
+  let tx = close_tx(state)
+  validate(
+    params(),
+    wiring,
+    Close,
+    Transaction {
+      ..tx,
+      outputs: [close_payment(lovelace_in(tx.inputs) + final_rewards)],
+      certificates: [],
+    },
+  )
+}
+
+// ## Harvest
+
+const yield_script = #"9999999999999999999999999999999999999999999999999999abcd"
+
+fn yield_params() -> VaultParams {
+  VaultParams { ..params(), yield_script }
+}
+
+fn harvest_tx(
+  old: VaultState,
+  senior_gain: Int,
+  junior_gain: Int,
+  rewards: Int,
+) -> Transaction {
+  let new = VaultState {
+    ..old,
+    senior_value: old.senior_value + senior_gain,
+    junior_value: old.junior_value + junior_gain,
+  }
+  Transaction {
+    ..logic_tx(),
+    inputs: [state_input(yield_params(), old)],
+    outputs: [state_output(yield_params(), new)],
+    withdrawals: [
+      Pair(Script(wiring.own), 0),
+      Pair(Script(wiring.stake_script), rewards),
+      Pair(Script(yield_script), 0),
+    ],
+  }
+}
+
+fn validate_harvest(tx: Transaction) -> Bool {
+  validate(yield_params(), wiring, Harvest, tx)
+}
+
+test harvest_books_rewards() {
+  validate_harvest(harvest_tx(funded_state(), 8_000_000, 2_000_000, 10_000_000))
+}
+
+test harvest_rejects_unbooked_rewards() fail {
+  validate_harvest(harvest_tx(funded_state(), 8_000_000, 1_000_000, 10_000_000))
+}
+
+test harvest_rejects_overbooking() fail {
+  validate_harvest(harvest_tx(funded_state(), 8_000_000, 3_000_000, 10_000_000))
+}
+
+test harvest_rejects_nothing_to_harvest() fail {
+  validate_harvest(harvest_tx(funded_state(), 0, 0, 0))
+}
+
+test harvest_rejects_without_yield_script() fail {
+  let tx = harvest_tx(funded_state(), 8_000_000, 2_000_000, 10_000_000)
+  validate_harvest(
+    Transaction {
+      ..tx,
+      withdrawals: [
+        Pair(Script(wiring.own), 0),
+        Pair(Script(wiring.stake_script), 10_000_000),
+      ],
+    },
+  )
+}
+
+/// A split may only add to each tranche.
+test harvest_rejects_taking_from_a_tranche() fail {
+  validate_harvest(
+    harvest_tx(funded_state(), -1_000_000, 11_000_000, 10_000_000),
+  )
+}
+
+/// Value with no shares could never be paid out and would block Close.
+test harvest_rejects_yield_to_tranche_without_shares() fail {
+  let old = VaultState { ..funded_state(), senior_shares: 0, senior_value: 0 }
+  validate_harvest(harvest_tx(old, 1_000_000, 9_000_000, 10_000_000))
+}
+
+test harvest_rejects_with_no_shares_at_all() fail {
+  validate_harvest(harvest_tx(closed_book(), 0, 10_000_000, 10_000_000))
+}
+
+test harvest_rejects_other_change() fail {
+  let old = funded_state()
+  let tx = harvest_tx(old, 8_000_000, 2_000_000, 10_000_000)
+  let new = VaultState {
+    ..old,
+    senior_value: old.senior_value + 8_000_000,
+    junior_value: old.junior_value + 2_000_000,
+    sponsor_locked: 0,
+  }
+  validate_harvest(
+    Transaction { ..tx, outputs: [state_output(yield_params(), new)] },
+  )
+}
+
+test harvest_allowed_after_wind_down() {
+  let old = VaultState { ..funded_state(), wound_down: True }
+  validate_harvest(harvest_tx(old, 8_000_000, 2_000_000, 10_000_000))
+}
+
+/// No other transition may withdraw the vault's rewards.
+test deposit_rejects_reward_withdrawal() fail {
+  let (old, new) = senior_deposit()
+  let tx = deposit_tx(params(), old, new, Senior, 1_000_000_000)
+  validate(
+    params(),
+    wiring,
+    Deposit { tranche: Senior },
+    Transaction {
+      ..tx,
+      withdrawals: [
+        Pair(Script(wiring.own), 0),
+        Pair(Script(wiring.stake_script), 5_000_000),
+      ],
     },
   )
 }

@@ -6,7 +6,8 @@
 //// `@contracts-library/meshjs`, which the off-chain component uses to
 //// launch and update it.
 ////
-//// Only deposits, deployments and wind-down read Settings. Exit paths
+//// Only deposits, deployments, wind-down and `vault_stake`
+//// delegation read Settings. Exit paths
 //// (request, settle, recall, harvest) must never call `read`: after a
 //// Settings `Close` the reference input can no longer be supplied.
 

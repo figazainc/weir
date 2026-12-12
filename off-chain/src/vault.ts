@@ -1,6 +1,9 @@
+import { inspect } from "node:util";
+
 import {
   applyParamsToScript,
   type BuiltTx,
+  certificate,
   type Data,
   deserializeDatum,
   type IFetcher,
@@ -19,6 +22,7 @@ import {
   resolveScriptHash,
   serializeAddressObj,
   serializePlutusScript,
+  serializeRewardAddress,
   spend,
   stringToHex,
   toMeshUtxo,
@@ -64,8 +68,8 @@ export const LOVELACE: AssetId = { policyId: "", assetName: "" };
 export type VaultParams = {
   asset: AssetId;
   minJuniorBps: bigint;
-  juniorBonusBps: bigint;
   minReserveBps: bigint;
+  /** Hash of the yield script; see `yieldScriptHash`. */
   yieldScript: string;
   /** The only adapters the vault may ever use. Settings can only narrow. */
   adapters: AdapterEntry[];
@@ -95,6 +99,8 @@ export type VaultConfig = {
   params: VaultParams;
   /** Initial pool for the reserve's stake (hex pool id). */
   stakePool: string;
+  /** Share of senior yield moved to junior (a yield-script parameter). */
+  juniorBonusBps: bigint;
 };
 
 /** On-chain `QueueEntry`: what a node pays out. */
@@ -155,6 +161,8 @@ export type VaultState = {
   sponsor: string;
   sponsorLocked: bigint;
   minUtxo: bigint;
+  /** Deposit paid to register `vault_stake`; refunded to the sponsor at Close. */
+  stakeDeposit: bigint;
   woundDown: boolean;
 };
 
@@ -180,7 +188,6 @@ export function vaultParamsData(p: VaultParams): Data {
   return mConStr0([
     assetData(p.asset),
     p.minJuniorBps,
-    p.juniorBonusBps,
     p.minReserveBps,
     p.yieldScript,
     p.adapters.map((a) => mConStr0([a.adapterHash, a.stateNftPolicy, a.cap])),
@@ -202,6 +209,7 @@ export function vaultStateData(s: VaultState): Data {
     addressToData(s.sponsor),
     s.sponsorLocked,
     s.minUtxo,
+    s.stakeDeposit,
     boolData(s.woundDown),
   ]);
 }
@@ -253,6 +261,7 @@ export const settleAction = (t: Tranche): Data => mConStr(4, [trancheData(t)]);
 export const windDownAction = (): Data => mConStr(5, []);
 export const releaseAction = (): Data => mConStr(6, []);
 export const closeAction = (): Data => mConStr(7, []);
+export const harvestAction = (): Data => mConStr(8, []);
 
 const VOID = mConStr0([]);
 
@@ -266,6 +275,9 @@ export type VaultScripts = {
   /** `vault_stake(state_policy, settings, stake_pool)`. */
   stake: PlutusScript;
   stakeHash: string;
+  /** `pro_rata_yield(state_policy, junior_bonus_bps)`. */
+  yield: PlutusScript;
+  yieldHash: string;
   /** `vault(params, state_policy, stake_script)`. */
   vault: PlutusScript;
   vaultHash: string;
@@ -301,6 +313,15 @@ export function vaultScripts(
     config.stakePool,
   ]);
   const stakeHash = resolveScriptHash(stake.code, stake.version);
+  const yieldScript = applied(blueprint, "pro_rata_yield.withdraw", [
+    statePolicy,
+    config.juniorBonusBps,
+  ]);
+  const yieldHash = resolveScriptHash(yieldScript.code, yieldScript.version);
+  if (config.params.yieldScript !== yieldHash)
+    throw new Error(
+      `params.yieldScript must be ${yieldHash} (see yieldScriptHash)`,
+    );
   const vault = applied(blueprint, "vault.withdraw", [
     vaultParamsData(config.params),
     statePolicy,
@@ -308,7 +329,31 @@ export function vaultScripts(
   ]);
   const vaultHash = resolveScriptHash(vault.code, vault.version);
   const { address } = serializePlutusScript(vault, stakeHash, networkId, true);
-  return { state, statePolicy, stake, stakeHash, vault, vaultHash, address };
+  return {
+    state,
+    statePolicy,
+    stake,
+    stakeHash,
+    yield: yieldScript,
+    yieldHash,
+    vault,
+    vaultHash,
+    address,
+  };
+}
+
+/** The yield script hash a vault's `params.yieldScript` must hold. */
+export function yieldScriptHash(
+  blueprint: Blueprint,
+  seed: OutRef,
+  juniorBonusBps: bigint,
+): string {
+  const state = applied(blueprint, "vault_state.mint", [outputRefToData(seed)]);
+  const script = applied(blueprint, "pro_rata_yield.withdraw", [
+    resolveScriptHash(state.code, state.version),
+    juniorBonusBps,
+  ]);
+  return resolveScriptHash(script.code, script.version);
 }
 
 // ## Accounting (mirrors on-chain `weir/vault_logic`)
@@ -374,18 +419,28 @@ const vaultLogic = (scripts: VaultScripts, action: Data) =>
   });
 
 /**
- * Register the `vault` withdraw-0 credential. Must land before Create,
- * in a separate transaction that does not spend the seed.
+ * Register the `vault` and yield-script withdraw-0 credentials. Must
+ * land before Create, in a separate transaction that does not spend
+ * the seed. (`vault_stake` is registered by Create itself.)
  */
 export async function registerVault(
   input: SettingsInput,
   scripts: VaultScripts,
-): Promise<BuiltTx> {
+  /** Script hashes already registered (see `alreadyRegistered`). */
+  registered: string[] = [],
+): Promise<BuiltTx | null> {
+  // Registration needs no witness, so someone may have done it already.
+  // Indexers do not report it reliably; the ledger's rejection does.
+  const missing = [scripts.vault, scripts.yield].filter(
+    (script) =>
+      !registered.includes(resolveScriptHash(script.code, script.version)),
+  );
+  if (missing.length === 0) return null;
   const builder = new TxBuilder({
     network: input.network,
     provider: input.provider,
   });
-  return builder.build([registerWithdrawalScript(scripts.vault)], {
+  return builder.build(missing.map(registerWithdrawalScript), {
     payer: input.wallet,
   });
 }
@@ -416,9 +471,27 @@ export async function createVault(
     config: VaultConfig;
     sponsor: string;
     sponsorLock: bigint;
+    /** Required when the vault has Settings: `vault_stake` reads its pool. */
+    settings?: SettingsRef;
+    /**
+     * `vault_stake` is already registered by someone else (no witness
+     * is needed): Create only delegates and records no deposit. If this
+     * is wrong, the ledger rejects Create; see `alreadyRegistered`.
+     */
+    stakeRegistered?: boolean;
   },
 ): Promise<BuiltTx> {
   const { scripts, config } = input;
+  const preRegistered = input.stakeRegistered ?? false;
+  const protocol = await input.provider.fetchProtocolParameters(Number.NaN);
+  const stakeDeposit = preRegistered ? 0n : BigInt(protocol.keyDeposit);
+  let settingsUtxo: UTxO | undefined;
+  if (config.params.settings !== null) {
+    if (input.settings === undefined)
+      throw new Error("This vault needs its Settings ref");
+    settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
+    if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
+  }
   const seed = (
     await input.provider.fetchUTxOs(config.seed.txHash, config.seed.outputIndex)
   )[0];
@@ -433,6 +506,7 @@ export async function createVault(
     sponsor: input.sponsor,
     sponsorLocked: input.sponsorLock,
     minUtxo: 0n,
+    stakeDeposit,
     woundDown: false,
   };
   const minUtxo = await sponsorMinUtxo(
@@ -473,6 +547,23 @@ export async function createVault(
       },
     }),
     vaultLogic(scripts, createAction()),
+    // Staked from the start, voting Always Abstain; `vault_stake` checks
+    // the pool. The deposit is recorded in the state.
+    preRegistered
+      ? certificate.stakeAndVoteDelegation({
+          stake: { type: "SCRIPT", value: scripts.stakeHash },
+          pool: config.stakePool,
+          drep: "alwaysAbstain",
+          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+        })
+      : certificate.stakeVoteRegistrationAndDelegation({
+          stake: { type: "SCRIPT", value: scripts.stakeHash },
+          pool: config.stakePool,
+          drep: "alwaysAbstain",
+          deposit: stakeDeposit,
+          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+        }),
+    settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
     // Positional: state, senior root, junior root, genesis.
     stateOutput(scripts, config.params, state),
     queueOutput(scripts, await root("senior")),
@@ -1114,6 +1205,7 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
   )[0];
   if (genesis === undefined) throw new Error("Genesis marker not found");
   const utxos = [current.utxo, senior.root.utxo, junior.root.utxo, genesis];
+  const rewards = await vaultRewards(input.provider, scripts, networkId);
   const lovelace = utxos.reduce(
     (sum, u) =>
       sum +
@@ -1138,15 +1230,141 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
         },
       }),
       vaultLogic(scripts, closeAction()),
+      // The last rewards and the stake deposit go to the sponsor.
+      // Always present, so `vault_stake` runs even with no rewards left.
+      withdrawal.plutus({
+        script: scripts.stake,
+        redeemer: { data: VOID },
+        amount: rewards,
+      }),
+      // Refund only a deposit the sponsor paid (see `createVault`).
+      s.stakeDeposit > 0n &&
+        certificate.stakeDeregistration({
+          stake: { type: "SCRIPT", value: scripts.stakeHash },
+          refund: s.stakeDeposit,
+          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+        }),
       output({
         address: s.sponsor,
-        value: { lovelace },
+        value: { lovelace: lovelace + rewards + s.stakeDeposit },
         datum: { type: "inline", data: scripts.statePolicy },
       }),
       validity({ from, until: from + LIFECYCLE_TTL_MS }),
     ],
     { payer: input.wallet },
   );
+}
+
+// ## Harvest
+
+/**
+ * The senior part of booked yield `y`; junior gets the rest. Mirrors
+ * on-chain `yield.senior_share`.
+ */
+export function yieldSeniorShare(
+  old: VaultState,
+  y: bigint,
+  juniorBonusBps: bigint,
+): bigint {
+  const weigh = (shares: bigint, value: bigint) => (shares === 0n ? 0n : value);
+  let wSenior = weigh(old.seniorShares, old.seniorValue);
+  let wJunior = weigh(old.juniorShares, old.juniorValue);
+  if (wSenior + wJunior === 0n) {
+    wSenior = old.seniorShares;
+    wJunior = old.juniorShares;
+  }
+  const proRata = (y * wSenior) / (wSenior + wJunior);
+  const bonus =
+    old.juniorShares === 0n ? 0n : (proRata * juniorBonusBps) / 10_000n;
+  return proRata - bonus;
+}
+
+/** The `vault_stake` reward address. */
+export const stakeRewardAddress = (scripts: VaultScripts, networkId: number) =>
+  serializeRewardAddress(scripts.stakeHash, true, networkId === 1 ? 1 : 0);
+
+/** The withdrawable `vault_stake` rewards. */
+export async function vaultRewards(
+  fetcher: IFetcher,
+  scripts: VaultScripts,
+  networkId: number,
+): Promise<bigint> {
+  const info = await accountInfo(
+    fetcher,
+    stakeRewardAddress(scripts, networkId),
+  );
+  return info === null ? 0n : BigInt(info.rewards ?? "0");
+}
+
+/**
+ * Script hashes a ledger rejection reports as already registered
+ * (`StakeKeyRegisteredDELEG`). Pass them back to `registerVault`, or
+ * set `stakeRegistered` on `createVault`, and rebuild.
+ */
+export function alreadyRegistered(error: unknown): string[] {
+  const text = inspect(error, { depth: 12 });
+  const found = text.matchAll(
+    /StakeKeyRegisteredDELEG \(ScriptHashObj \(ScriptHash \\*"([0-9a-f]{56})/g,
+  );
+  return [...new Set([...found].map((m) => m[1]!))];
+}
+
+/**
+ * The indexer's account record, or null if it has none (never
+ * registered, or deregistered). Any other error is rethrown.
+ */
+export async function accountInfo(
+  fetcher: IFetcher,
+  rewardAddress: string,
+): Promise<Awaited<ReturnType<IFetcher["fetchAccountInfo"]>> | null> {
+  try {
+    return await fetcher.fetchAccountInfo(rewardAddress);
+  } catch (error) {
+    // Mesh providers throw the HTTP error as a JSON string.
+    const text = typeof error === "string" ? error : String(error);
+    if (/"status":\s*404/.test(text)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Build Harvest: withdraw the full `vault_stake` reward balance into the
+ * reserve, split by the yield script. ADA vaults only.
+ */
+export async function harvestVault(
+  input: LifecycleInput & { juniorBonusBps: bigint },
+): Promise<{ built: BuiltTx; rewards: bigint; seniorGain: bigint }> {
+  const { scripts, params } = input;
+  const { current, builder, from, networkId } = await lifecycleStart(input);
+  const old = current.state;
+  const rewards = await vaultRewards(input.provider, scripts, networkId);
+  if (rewards === 0n) throw new Error("No rewards to harvest");
+  const seniorGain = yieldSeniorShare(old, rewards, input.juniorBonusBps);
+  const next: VaultState = {
+    ...old,
+    seniorValue: old.seniorValue + seniorGain,
+    juniorValue: old.juniorValue + (rewards - seniorGain),
+  };
+  const built = await builder.build(
+    [
+      spendVaultUtxo(scripts, current.utxo),
+      vaultLogic(scripts, harvestAction()),
+      withdrawal.plutus({
+        script: scripts.stake,
+        redeemer: { data: VOID },
+        amount: rewards,
+      }),
+      withdrawal.plutus({
+        script: scripts.yield,
+        redeemer: { data: VOID },
+        amount: 0n,
+      }),
+      stateOutput(scripts, params, next),
+      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+    ],
+    { payer: input.wallet },
+  );
+  return { built, rewards, seniorGain };
 }
 
 // ## Decoding
@@ -1195,7 +1413,7 @@ export function decodeVaultState(
   networkId: number,
 ): VaultState {
   const json = deserializeDatum<PlutusJson>(datumCbor);
-  const f = fields(json, 0, 9);
+  const f = fields(json, 0, 10);
   return {
     seniorShares: int(f[0]),
     juniorShares: int(f[1]),
@@ -1205,7 +1423,8 @@ export function decodeVaultState(
     sponsor: serializeAddressObj(f[5] as never, networkId),
     sponsorLocked: int(f[6]),
     minUtxo: int(f[7]),
-    woundDown: bool(f[8]),
+    stakeDeposit: int(f[8]),
+    woundDown: bool(f[9]),
   };
 }
 

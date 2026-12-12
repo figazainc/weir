@@ -10,8 +10,12 @@ import { describe, expect, it } from "vitest";
 import { bundledBlueprint } from "./blueprint.js";
 import {
   admitAction,
+  alreadyRegistered,
   closeAction,
   createAction,
+  harvestAction,
+  yieldScriptHash,
+  yieldSeniorShare,
   depositAction,
   releaseAction,
   settleAction,
@@ -43,7 +47,6 @@ const NODE_CBOR =
 const PARAMS: VaultParams = {
   asset: LOVELACE,
   minJuniorBps: 2_000n,
-  juniorBonusBps: 2_000n,
   minReserveBps: 3_000n,
   yieldScript: "ff".repeat(28),
   adapters: [],
@@ -77,6 +80,7 @@ describe("vault off-chain", () => {
       sponsor: "",
       sponsorLocked: 0n,
       minUtxo: 0n,
+      stakeDeposit: 0n,
       woundDown: false,
     });
     expect(juniorFloorHolds(PARAMS, s(1_600n, 400n))).toBe(true);
@@ -93,6 +97,7 @@ describe("vault off-chain", () => {
       sponsor: await SPONSOR,
       sponsorLocked: 2n,
       minUtxo: 6n,
+      stakeDeposit: 7n,
       woundDown: true,
     };
     const cbor = serializeData(vaultStateData(state), "Mesh");
@@ -166,6 +171,7 @@ describe("vault off-chain", () => {
       enc(windDownAction()),
       enc(releaseAction()),
       enc(closeAction()),
+      enc(harvestAction()),
     ]).toEqual([
       "d87980",
       "d87a9fd87a80ff",
@@ -174,6 +180,7 @@ describe("vault off-chain", () => {
       "d87e80",
       "d87f80",
       "d9050080",
+      "d9050180",
     ]);
   });
 
@@ -185,8 +192,43 @@ describe("vault off-chain", () => {
       adapters: [{ adapterHash: "11".repeat(28), stateNftPolicy: "22".repeat(28), cap: 1_000_000_000n }],
     };
     expect(serializeData(vaultParamsData(params), "Mesh")).toBe(
-      "d8799fd8799f4040ff1907d01907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff",
+      "d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff",
     );
+  });
+
+  // Same cases as on-chain `yield.ak` tests.
+  it("splits yield like the yield script", () => {
+    const book = (ss: bigint, sv: bigint, js: bigint, jv: bigint): VaultState => ({
+      seniorShares: ss,
+      seniorValue: sv,
+      juniorShares: js,
+      juniorValue: jv,
+      deployed: [],
+      sponsor: "",
+      sponsorLocked: 0n,
+      minUtxo: 0n,
+      stakeDeposit: 0n,
+      woundDown: false,
+    });
+    expect(yieldSeniorShare(book(800n, 800n, 200n, 200n), 1_000n, 0n)).toBe(800n);
+    expect(yieldSeniorShare(book(800n, 800n, 200n, 200n), 1_000n, 2_000n)).toBe(640n);
+    expect(yieldSeniorShare(book(1n, 1n, 2n, 2n), 1_000n, 0n)).toBe(333n);
+    expect(yieldSeniorShare(book(0n, 0n, 200n, 200n), 1_000n, 2_000n)).toBe(0n);
+    expect(yieldSeniorShare(book(800n, 800n, 0n, 0n), 1_000n, 2_000n)).toBe(1_000n);
+    expect(yieldSeniorShare(book(800n, 800n, 200n, 0n), 1_000n, 0n)).toBe(1_000n);
+    expect(yieldSeniorShare(book(300n, 0n, 100n, 0n), 1_000n, 0n)).toBe(750n);
+  });
+
+  it("reads already-registered hashes from a ledger rejection", () => {
+    // As returned by Yaci's submit API (captured from the devnet).
+    const cause =
+      '{"data":{"message":"{\\"error\\":[\\"ConwayCertsFailure (CertFailure (DelegFailure (StakeKeyRegisteredDELEG (ScriptHashObj (ScriptHash \\\\\\"' +
+      "ef".repeat(28) +
+      '\\\\\\")))))\\"]}"}}';
+    expect(alreadyRegistered(new Error("refused", { cause }))).toEqual([
+      "ef".repeat(28),
+    ]);
+    expect(alreadyRegistered(new Error("other"))).toEqual([]);
   });
 
   it("sorts positions like the validator", () => {
@@ -199,19 +241,30 @@ describe("vault off-chain", () => {
     ).toBe(true);
   });
 
-  it.runIf(bundledBlueprint !== null)("wires the three scripts", () => {
-    const scripts = vaultScripts(
-      bundledBlueprint!,
-      {
-        seed: { txHash: "00".repeat(32), outputIndex: 0 },
-        params: PARAMS,
-        stakePool: "33".repeat(28),
+  it.runIf(bundledBlueprint !== null)("wires the four scripts", () => {
+    const seed = { txHash: "00".repeat(32), outputIndex: 0 };
+    const config = {
+      seed,
+      params: {
+        ...PARAMS,
+        yieldScript: yieldScriptHash(bundledBlueprint!, seed, 2_000n),
       },
-      0,
-    );
+      stakePool: "33".repeat(28),
+      juniorBonusBps: 2_000n,
+    };
+    const scripts = vaultScripts(bundledBlueprint!, config, 0);
     expect(
-      new Set([scripts.statePolicy, scripts.stakeHash, scripts.vaultHash]).size,
-    ).toBe(3);
+      new Set([
+        scripts.statePolicy,
+        scripts.stakeHash,
+        scripts.yieldHash,
+        scripts.vaultHash,
+      ]).size,
+    ).toBe(4);
+    // A yield hash that does not match the derived script is refused.
+    expect(() =>
+      vaultScripts(bundledBlueprint!, { ...config, juniorBonusBps: 0n }, 0),
+    ).toThrow();
     expect(scripts.address).toMatch(/^addr_test1/);
   });
 });

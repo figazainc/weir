@@ -68,11 +68,10 @@ pub type VaultParams {
   asset: VaultAsset,
   /// Junior's minimum share of total tranche value.
   min_junior_bps: Int,
-  /// Share of senior yield moved to junior. 0 = plain pro-rata.
-  junior_bonus_bps: Int,
   /// Reserve floor as a share of total vault value.
   min_reserve_bps: Int,
-  /// Yield-distribution withdraw-0 script.
+  /// Yield-distribution withdraw-0 script. It decides how booked yield
+  /// is split between tranches (`validators/yield.ak`).
   yield_script: ScriptHash,
   /// The only adapters this vault may ever use. Settings can narrow
   /// this set and lower caps, never widen or raise them.
@@ -95,7 +94,6 @@ pub type VaultParams {
 pub fn params_are_valid(params: VaultParams) -> Bool {
   and {
     is_bps(params.min_junior_bps),
-    is_bps(params.junior_bonus_bps),
     is_bps(params.min_reserve_bps),
     params.maturity > 0,
     params.junior_notice >= 0,
@@ -140,7 +138,7 @@ fn is_hash28_credential(credential: Credential) -> Bool {
   }
 }
 
-fn is_bps(value: Int) -> Bool {
+pub fn is_bps(value: Int) -> Bool {
   value >= 0 && value <= bps_denominator
 }
 
@@ -282,6 +280,9 @@ pub type VaultState {
   sponsor_locked: Int,
   /// Lovelace owned by the sponsor; never part of the reserve.
   min_utxo: Int,
+  /// Deposit paid to register `vault_stake` at Create. Refunded to the
+  /// sponsor at Close.
+  stake_deposit: Int,
   wound_down: Bool,
 }
 
@@ -305,6 +306,9 @@ pub type VaultAction {
   /// Burns the state NFT, both roots and the genesis marker once every
   /// claim is paid; their lovelace goes to `sponsor`.
   Close
+  /// Withdraws the `vault_stake` reward balance into the reserve; the
+  /// yield script splits it between tranches.
+  Harvest
 }
 
 /// One lending adapter a vault may use. Fixed in `VaultParams`.
@@ -349,7 +353,6 @@ fn valid_params() -> VaultParams {
   VaultParams {
     asset: lovelace,
     min_junior_bps: 2_000,
-    junior_bonus_bps: 2_000,
     min_reserve_bps: 3_000,
     yield_script: #"00000000000000000000000000000000000000000000000000000000",
     adapters: [
@@ -379,7 +382,7 @@ test bps_bounds_are_inclusive() {
 
 test bps_above_100_percent_fails() fail {
   expect
-    params_are_valid(VaultParams { ..valid_params(), junior_bonus_bps: 10_001 })
+    params_are_valid(VaultParams { ..valid_params(), min_reserve_bps: 10_001 })
 }
 
 test negative_bps_fails() fail {
@@ -526,7 +529,7 @@ test vault_action_cbor_matches_off_chain() {
 /// bytes (`off-chain/src/vault.test.ts`). Catches field-order drift.
 test vault_params_cbor_matches_off_chain() {
   let p: Data = valid_params()
-  cbor.serialise(p) == #"d8799fd8799f4040ff1907d01907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff"
+  cbor.serialise(p) == #"d8799fd8799f4040ff1907d0190bb8581c000000000000000000000000000000000000000000000000000000009fd8799f581c11111111111111111111111111111111111111111111111111111111581c222222222222222222222222222222222222222222222222222222221a3b9aca00ffffd87a801b000001a3185c50001a240c84001a000493e01a000927c0ff"
 }
 
 /// Shared fixture: off-chain `queueNodeKey` and `queueRootName` must

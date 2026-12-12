@@ -64,7 +64,6 @@ fn test_params() -> VaultParams {
   VaultParams {
     asset: types.lovelace,
     min_junior_bps: 2_000,
-    junior_bonus_bps: 0,
     min_reserve_bps: 3_000,
     yield_script: #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     adapters: [],

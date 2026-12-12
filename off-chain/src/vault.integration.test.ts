@@ -2,7 +2,14 @@ import { existsSync } from "node:fs";
 import { inspect } from "node:util";
 
 import { config as loadDotenv } from "dotenv";
-import { type BuiltTx, MeshWallet, YaciProvider } from "@meshsdk/core";
+import {
+  type BuiltTx,
+  certificate,
+  deserializePoolId,
+  TxBuilder,
+  MeshWallet,
+  YaciProvider,
+} from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import { bundledBlueprint } from "./blueprint.js";
@@ -25,6 +32,9 @@ import {
   type VaultConfig,
   vaultScripts,
   windDownVault,
+  alreadyRegistered,
+  stakeRewardAddress,
+  yieldScriptHash,
 } from "./vault.js";
 
 // Lifecycle stages 1, 3 and 4 (docs/lifecycle.txt) on a Yaci devnet:
@@ -41,6 +51,10 @@ for (const path of ["../.env", ".env.local", ".env"]) {
 }
 
 const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+/** Yaci DevKit's default pool (yaci-devkit docs, *Default Pool ID*). */
+const DEVNET_POOL = deserializePoolId(
+  "pool1wvqhvyrgwch4jq9aa84hc8q4kzvyq2z3xr6mpafkqmx9wce39zy",
+);
 const adminUrl = (
   process.env.YACI_ADMIN_URL ?? "http://localhost:10000"
 ).trim();
@@ -125,9 +139,8 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       params: {
         asset: LOVELACE,
         minJuniorBps: 2_000n,
-        juniorBonusBps: 2_000n,
         minReserveBps: 3_000n,
-        yieldScript: "ff".repeat(28),
+        yieldScript: "",
         adapters: [],
         settings: null,
         maturity: BigInt(Date.now() + 86_400_000),
@@ -135,13 +148,19 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         maxValidityWidth: 60_000n,
         admitDelay: 0n,
       },
-      stakePool: "33".repeat(28),
+      stakePool: DEVNET_POOL,
+      juniorBonusBps: 2_000n,
     };
+    config.params.yieldScript = yieldScriptHash(
+      bundledBlueprint!,
+      config.seed,
+      config.juniorBonusBps,
+    );
     const scripts = vaultScripts(bundledBlueprint!, config, 0);
     const asDepositor = { provider, wallet: depositor.wallet, network };
     const asSponsor = { provider, wallet: sponsor.wallet, network };
 
-    await submit(await registerVault(asDepositor, scripts), provider);
+    await submit((await registerVault(asDepositor, scripts))!, provider);
 
     await submit(
       await createVault({
@@ -157,6 +176,12 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     expect(created.juniorValue).toBe(100n * ADA);
     expect(created.sponsorLocked).toBe(100n * ADA);
     expect(created.minUtxo).toBeGreaterThan(0n);
+    // Create registered `vault_stake` and delegated it to the pool.
+    expect(created.stakeDeposit).toBeGreaterThan(0n);
+    const account = await provider.fetchAccountInfo(
+      stakeRewardAddress(scripts, 0),
+    );
+    expect(account.poolId).toBeDefined();
 
     const deposit = (tranche: "senior" | "junior", ada: bigint) =>
       depositToVault({
@@ -309,9 +334,8 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       params: {
         asset: LOVELACE,
         minJuniorBps: 2_000n,
-        juniorBonusBps: 0n,
         minReserveBps: 3_000n,
-        yieldScript: "ff".repeat(28),
+        yieldScript: "",
         adapters: [],
         settings: null,
         maturity: BigInt(maturity),
@@ -319,23 +343,61 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         maxValidityWidth: 60_000n,
         admitDelay: 0n,
       },
-      stakePool: "33".repeat(28),
+      stakePool: DEVNET_POOL,
+      juniorBonusBps: 2_000n,
     };
+    config.params.yieldScript = yieldScriptHash(
+      bundledBlueprint!,
+      config.seed,
+      config.juniorBonusBps,
+    );
     const scripts = vaultScripts(bundledBlueprint!, config, 0);
     const asDepositor = { provider, wallet: depositor.wallet, network };
     const asSponsor = { provider, wallet: sponsor.wallet, network };
     const opts = { ...asDepositor, scripts, params: config.params };
 
-    await submit(await registerVault(asDepositor, scripts), provider);
+    // A third party registers `vault_stake` and `vault` first. That needs
+    // no witness, so no script can stop it; Create must still work.
     await submit(
-      await createVault({
+      await new TxBuilder({ network, provider }).build(
+        [scripts.stakeHash, scripts.vaultHash].map((value) =>
+          certificate.legacyStakeRegistration({
+            stake: { type: "SCRIPT", value },
+          }),
+        ),
+        { payer: depositor.wallet },
+      ),
+      provider,
+    );
+    // The ledger's rejection names what is already registered; rebuild.
+    const rejected = async (built: BuiltTx) => {
+      await built.sign();
+      return built.submit().then(
+        () => [],
+        (error: unknown) => alreadyRegistered(error),
+      );
+    };
+    expect(await rejected((await registerVault(asDepositor, scripts))!)).toEqual(
+      [scripts.vaultHash],
+    );
+    await submit(
+      (await registerVault(asDepositor, scripts, [scripts.vaultHash]))!,
+      provider,
+    );
+    const create = (stakeRegistered: boolean) =>
+      createVault({
         ...asSponsor,
         scripts,
         config,
         sponsor: sponsor.address,
         sponsorLock: 50n * ADA,
-      }),
-      provider,
+        stakeRegistered,
+      });
+    expect(await rejected(await create(false))).toEqual([scripts.stakeHash]);
+    await submit(await create(true), provider);
+    // The deposit is not the sponsor's, so none is recorded.
+    expect((await readVault(provider, scripts, 0))!.state.stakeDeposit).toBe(
+      0n,
     );
     for (const [tranche, ada] of [["junior", 100n], ["senior", 200n]] as const) {
       const d = await depositToVault({ ...opts, tranche, amount: ada * ADA });
@@ -387,12 +449,24 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     await expect(closeVault(opts)).rejects.toThrow();
     await exit(sponsor, "junior", 50n);
 
-    const sponsorBefore = (await provider.fetchAddressUTxOs(sponsor.address))
-      .length;
+    const lovelaceAt = async (address: string) =>
+      (await provider.fetchAddressUTxOs(address)).reduce(
+        (sum, u) =>
+          sum +
+          BigInt(
+            u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0",
+          ),
+        0n,
+      );
+    const { stakeDeposit } = (await readVault(provider, scripts, 0))!.state;
+    const vaultLovelace = await lovelaceAt(scripts.address);
+    const sponsorBefore = await lovelaceAt(sponsor.address);
     await submit(await closeVault(opts), provider);
     expect(await provider.fetchAddressUTxOs(scripts.address)).toEqual([]);
-    expect(
-      (await provider.fetchAddressUTxOs(sponsor.address)).length,
-    ).toBeGreaterThan(sponsorBefore);
+    // The depositor pays the fee; the sponsor gets every vault lovelace
+    // back, plus any `vault_stake` deposit they paid (none here).
+    expect((await lovelaceAt(sponsor.address)) - sponsorBefore).toBe(
+      vaultLovelace + stakeDeposit,
+    );
   }, 900_000);
 });

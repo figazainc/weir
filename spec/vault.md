@@ -59,7 +59,7 @@ Settings instance. The admin can never move funds.
 | `min_junior_bps`     | Junior's minimum share of total tranche value.      |
 | `junior_bonus_bps`   | Share of senior yield moved to junior. 0 = pro-rata. |
 | `min_reserve_bps`    | Reserve floor as a share of total vault value.      |
-| `yield_script`       | Hash of the yield-distribution withdraw-0 script.   |
+| `yield_script`       | Hash of the yield script. See *Yield split*.        |
 | `adapters`           | The only adapters ever usable: `List<AdapterEntry>`, each `{ adapter_hash, state_nft_policy, cap }`. Unique hashes, caps > 0. |
 | `settings`           | `None` (no admin) or `Some(settings NFT)`.          |
 | `stake_pool`         | Initial pool for the reserve's stake.               |
@@ -70,9 +70,9 @@ Settings instance. The admin can never move funds.
 | `max_deployed_entries` | Most adapters holding principal at once (bounds the state datum). |
 | `seed`               | One-shot `OutputReference` for the vault state NFT. |
 
-`seed` is a parameter of `vault_state` and `stake_pool` of
-`vault_stake`; the rest are `vault`'s `VaultParams` (see *Script
-wiring*).
+`seed` is a parameter of `vault_state`, `stake_pool` of
+`vault_stake` and `junior_bonus_bps` of the yield script; the rest
+are `vault`'s `VaultParams` (see *Script wiring*).
 
 Ratios are integers in basis points: 10,000 bps = 100%. Checks
 cross-multiply instead of dividing, so they are exact, e.g.
@@ -185,11 +185,15 @@ datum (`on-chain/lib/weir/types.ak`):
   `junior_shares` includes `sponsor_locked`.
 - `senior_value`, `junior_value`: book value per tranche, in `asset`.
 - `deployed: Pairs<ScriptHash, Int>`: principal at each adapter.
-- `sponsor: Address`: receives the sponsor lock and `min_utxo` at the
-  end of wind-down.
+- `sponsor: Address`: receives the sponsor lock at Release, and
+  `min_utxo` and `stake_deposit` at Close.
 - `sponsor_locked: Int`: junior shares booked to the sponsor. They
   are not minted until release, so no token can leave early.
 - `min_utxo: Int`: the sponsor's lovelace in the state UTxO.
+- `stake_deposit: Int`: the deposit the sponsor paid to register
+  `vault_stake` at Create, or 0 if someone else had registered it.
+  The refund is not visible on-chain, so it is recorded here for
+  Close.
 - `wound_down: Bool`.
 
 The reserve is held in the state UTxO only. Every deposit, payout,
@@ -386,7 +390,7 @@ handler runs (contracts-library `withdraw_zero`, aiken-design-patterns
 | `vault` publish      | publish    | `withdraw_zero.accept_registration`.     |
 | `vault_state`        | mint       | One-shot state NFT. See below.           |
 | `vault_stake`        | stake      | Vault address stake credential. See *Staking*. |
-| `yield`              | withdraw-0 | Splits realised yield (parameter).       |
+| `pro_rata_yield`     | withdraw-0 | Splits booked yield. See *Yield split*.  |
 | adapters             | withdraw-0 | Read state, value positions in `asset`.  |
 | Settings             | library    | Precompiled in `@contracts-library/meshjs`. |
 
@@ -396,8 +400,8 @@ rides along unchecked.
 
 Each withdraw-0 script's `publish` handler is
 `withdraw_zero.accept_registration`, except `vault_stake` (see
-*Staking*). Deregistration is refused, so each script's registration
-deposit is never refunded.
+*Staking*). Deregistration is refused, so their registration
+deposits are never refunded. `vault_stake`'s is refunded at Close.
 
 Script hashes are fixed parameters, never taken from a datum or
 redeemer.
@@ -419,7 +423,9 @@ depends on its own:
    Create mints. Only Close burns it.
 2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
    through the state NFT (see *Staking*).
-3. `vault(params, state_policy, stake_script)`. Create checks that
+3. `pro_rata_yield(state_policy, junior_bonus_bps)`. Its hash is
+   `vault`'s `yield_script` parameter.
+4. `vault(params, state_policy, stake_script)`. Create checks that
    the state output is at exactly (`vault`, `vault_stake`).
 
 The `vault` script cannot be the vault address's reward account: a
@@ -428,13 +434,15 @@ non-empty reward account must be withdrawn in full
 withdraw-0 would fail once rewards accrue. Hence the separate
 `vault_stake`.
 
-Scripts `vault` names by hash (`yield`, adapters) are applied before
-it and find the vault through the state NFT (`state_policy`). They
-cannot take `vault`'s hash as a parameter.
+Scripts `vault` names by hash (yield script, adapters) are applied
+before it and find the vault through the state NFT (`state_policy`).
+They cannot take `vault`'s hash as a parameter.
 
 ### Staking
 
-Staking rewards on the reserve are vault yield.
+In an ADA vault, staking rewards on the reserve are vault yield. In
+any other vault the only staked lovelace is min-UTxO lovelace;
+Harvest is refused, and all rewards go to the sponsor at Close.
 
 The `vault` address uses `vault_stake` as its stake credential, so
 the reserve and queue-entry UTxOs are staked. Its handlers:
@@ -443,16 +451,28 @@ the reserve and queue-entry UTxOs are staked. Its handlers:
   - registration;
   - delegation to `stake_pool` (the Settings value if there is a
     Settings instance, else the parameter);
-  - vote delegation to the predefined *Always Abstain* option.
+  - vote delegation to the predefined *Always Abstain* option;
+  - deregistration, only in a transaction that burns the state NFT
+    (Close).
 
-  It refuses deregistration and every other certificate.
+  It refuses every other certificate.
 - **`withdraw`** requires the state NFT to be spent in the same
-  transaction, and so `vault_logic` to run (see *Harvest*).
+  transaction, and so `vault_logic` to run.
 
-Rewards are vault yield, so every `vault_logic` transition except
-Harvest rejects a transaction that withdraws from `vault_stake`.
-Without that, whoever builds any vault transaction could withdraw the
-rewards to themselves.
+Create registers `vault_stake` and delegates it to the pool and
+Always Abstain in one certificate, and records its deposit in
+`stake_deposit`. So the reserve is staked from the first deposit.
+
+Registration needs no witness, so anyone can register `vault_stake`
+(its hash is known before Create) and no script can refuse it. Create
+then only delegates, with `stake_deposit = 0`. That deposit is not
+the sponsor's, and Close leaves it in place. The same holds for the
+other withdraw-0 credentials: registering them early does no harm.
+
+Only Harvest and Close accept a withdrawal from `vault_stake`:
+Harvest books it as yield, Close pays it to the sponsor. Every other
+transition rejects one. Without that, whoever builds any vault
+transaction could withdraw the rewards to themselves.
 
 Since delegation can only target the configured pool, anyone may
 submit it; doing so is not a griefing vector. Changing the pool is a
@@ -464,7 +484,8 @@ Vote delegation is fixed to Always Abstain, so no one directs the
 vault's governance weight.
 
 `withdraw_zero.accept_registration` is not used here, because this
-credential must also accept delegation certificates.
+credential must also accept delegation and deregistration
+certificates.
 
 Conway rejects reward withdrawals from credentials with no DRep
 delegation (`cips/CIP-0181`); Always Abstain is assumed to satisfy
@@ -532,6 +553,11 @@ UTxO to the exact `vault` address with the state NFT.
   UTxO holds `c` of `asset` plus `min_utxo` lovelace.
 - Senior starts empty, `deployed` empty, `wound_down` false.
 - `sponsor` passes the same payable-address check as a Request owner.
+- A single certificate stakes the vault: either it registers
+  `vault_stake` and delegates it to the pool and Always Abstain, with
+  deposit `stake_deposit > 0`; or, if `vault_stake` is already
+  registered, it only delegates the same way, with
+  `stake_deposit = 0`.
 
 ### Deposit (tranche T)
 
@@ -687,22 +713,57 @@ Links a run of unlinked nodes into T's list after one anchor.
 - Recall order is fixed: by adapter hash.
 - Allowed while paused and after Settings `Close`.
 - Gains above principal are split by the `yield` script.
-- Losses are recognised when realised, on recall (see *Open
-  questions*).
+- Losses are recognised when realised, on recall.
 - If the protocol has no liquidity, the vault is **stalled**: the
   queue order is kept and settlement resumes when liquidity returns.
 
 ### Harvest (permissionless)
 
-- Withdraw the full reward balance of `vault_stake` into the reserve.
-- The withdrawn amount counts towards conservation: the reserve grows
-  by exactly that amount.
-- The `yield` script splits it between tranches, like any other
-  realised yield.
+ADA vaults only: rewards are lovelace.
+
+- Spends the state UTxO; one `vault` output, the state.
+- Withdraws the full reward balance `R > 0` of `vault_stake` (the
+  ledger allows nothing less).
+- Only `senior_value` and `junior_value` change. Neither falls, and
+  together they grow by exactly `R`, so the reserve grows by `R`.
+- A tranche with no shares gains nothing; with no shares in either
+  tranche, Harvest is refused. Rewards then wait for a later Harvest,
+  or go to the sponsor at Close.
+- The yield script must run (withdraw-0 from `yield_script`); it
+  decides the split.
+- No mint, no Settings read: allowed while paused, after wind-down
+  and after Settings `Close`.
 - Keepers harvest every epoch. Rewards arrive about two
   epochs after they are earned, so a late depositor shares in some
   earlier rewards; harvesting often keeps that small.
-- Allowed while paused, after wind-down and after Settings `Close`.
+
+### Yield split
+
+`pro_rata_yield(state_policy, junior_bonus_bps)` reads the booked
+amount `y` from the state input and output, never from its redeemer.
+Weights are the tranche values before booking; a tranche with no
+shares weighs 0; if both weights are 0, share counts are used.
+
+- senior's pro-rata part:
+  `p = floor(y * w_senior / (w_senior + w_junior))`;
+- if junior has shares, `floor(p * junior_bonus_bps / 10_000)` of it
+  moves to junior;
+- junior gets the rest, so rounding goes to junior and the split
+  always adds up to `y`.
+
+`vault_logic` checks only what every split must respect (see
+*Harvest*), so a different split is a different script and a new
+vault instance, never an upgrade.
+
+**Yield capture (accepted for v1).** Yield raises the share price only
+when booked, at Harvest or at a gainful Recall, and payouts are priced
+at Settle. So a depositor can buy in just before a booking, request
+after it, and be paid at the higher price once `admit_delay` passes,
+taking `D / (V + D)` of the tranche's share of that yield from
+holders who earned it. Bounded by the junior floor (senior deposits)
+and `junior_notice` (junior deposits); impossible while deposits are
+closed. Per-harvest amounts are one epoch of rewards. Alternatives
+are listed under *Future work*.
 
 ### Wind-down
 
@@ -733,8 +794,12 @@ Links a run of unlinked nodes into T's list after one anchor.
     `next = queue_end`) and the genesis UTxO; no `vault` output.
   - Burns exactly the state NFT, both root tokens and the genesis
     marker.
-  - `outputs[0]` pays `sponsor` at least all their lovelace, with no
-    tokens and an inline datum holding the state policy. The tag
+  - Withdraws `vault_stake`'s remaining rewards `R` (possibly 0); the
+    withdrawal is required, so no one can close and strand them.
+  - Deregisters `vault_stake` if `stake_deposit > 0`.
+  - `outputs[0]` pays `sponsor` at least all their lovelace plus `R`
+    plus `stake_deposit`, with no tokens and an inline datum holding
+    the state policy. The tag
     stops one output satisfying the Close of two vaults with the same
     sponsor (double satisfaction). A script `sponsor` must accept that
     datum.
@@ -744,10 +809,6 @@ Links a run of unlinked nodes into T's list after one anchor.
   holder's claim stays redeemable for good. No holder's funds are
   ever at risk. A deadline that cancels unredeemed claims was
   rejected: it would break the deterministic-withdrawal promise.
-- **Accepted residual risk.** Value left in a tranche with no shares
-  (possible through Harvest) also blocks
-  Close for good, with the same consequence. Close never pays such
-  value to the sponsor.
 
 ## Junior exits
 
@@ -761,8 +822,8 @@ instead:
 
 Purpose: a junior who sees a loss coming cannot leave at once. If the
 loss is recognised within `junior_notice`, the junior still bears
-it. How well this protects seniors depends on when losses are
-recognised (see *Open questions*).
+it. Losses are recognised when realised, so this protects seniors
+only from losses realised within the notice period.
 
 Requests are irrevocable, so a junior cannot queue early and keep a
 running notice period as a free option.
@@ -810,8 +871,8 @@ alternatives are listed under *Future work*.
 - Datum hijacking: a continuing state or entry output sent elsewhere.
 - Unexpected assets: dust or extra tokens added to vault outputs.
 - Withdraw-0 bypass: an unpinned script hash.
-- Reward theft: a `vault_stake` withdrawal riding along on a
-  non-Harvest transaction.
+- Reward theft: a `vault_stake` withdrawal riding along on any
+  transaction but Harvest or Close.
 - Unpayable payee: an owner or sponsor address the ledger cannot pay
   (malformed hash, pointer), which would block its queue.
 - Queue insertion: skipping ahead, withholding others' admission, or
@@ -824,7 +885,7 @@ alternatives are listed under *Future work*.
 |-----------------------------------------|------|------------------------|
 | `contracts_library/settings`            | yes  |                        |
 | `contracts_library/authorization`       | yes  |                        |
-| `contracts_library/withdraw_zero`       | yes  | Not for `vault_stake`: must accept delegation. |
+| `contracts_library/withdraw_zero`       | yes  | Not for `vault_stake`: must accept delegation and deregistration. |
 | `contracts_library/upgradeability`      | no   | Variants are new instances by design. |
 | one-shot mint (`vault_state`)           | ours | The library has no one-shot policy helper. |
 | linked list (aiken-design-patterns)     | no   | See *Queue*: nodes hold shares; batch Settle. |
@@ -837,94 +898,95 @@ scope for our audit.
 
 ### Decisions needed
 
-1. **When does a loss count?** (*Recall*, *Invariants*) Losses must
-   reduce `junior_value` before `senior_value`; the question is when
-   a loss is recognised.
-   - *Realised:* only when a position is recalled for less than its
-     principal. Robust, but depositors can exit at the old share
-     price before a known loss is booked.
-   - *Mark-to-market:* re-value positions through their adapters on
-     every settlement. Fair, but the price read at settlement time
-     can be manipulated.
-   v1 assumes realised.
-
-2. **Which real lending protocol comes first?** (*Adapters*) It must
+1. **Which real lending protocol comes first?** (*Adapters*) It must
    be direct-interaction, keep its state in an NFT-authenticated
    UTxO, allow script-owned positions, and make a position's ADA
    value computable from that state.
 
-3. **Staking rewards after Close.** (*Staking*, *Wind-down*) Close
-   burns the state NFT, after which `vault_stake`'s `withdraw` can
-   never run. Rewards accrued since the last Harvest, and any still
-   accruing, are stranded, and the registration deposit is never
-   refunded. Option: Close also withdraws the final rewards into the
-   sponsor payment or a last payout, and deregisters `vault_stake`.
-
-4. **Integer width bound.** (*Vault state*) The state datum's size
+2. **Integer width bound.** (*Vault state*) The state datum's size
    bound needs a maximum width for share and value fields, which can
    grow if a tranche's price collapses.
 
 ### Defaults pending review
 
-5. **Recall order.** (*Recall*) By adapter hash.
-6. **Harvest cadence.** (*Harvest*) Every epoch.
-7. **`admit_delay`.** (*Queue*, *Settle*) A few minutes. Every exit
+3. **Recall order.** (*Recall*) By adapter hash.
+4. **Harvest cadence.** (*Harvest*) Every epoch.
+5. **`admit_delay`.** (*Queue*, *Settle*) A few minutes. Every exit
    waits at least this long; keepers and owners need that time to
    link older nodes.
-8. **`VaultSettings` layout.** (*Settings*) Final once Deploy exists.
-9. **Batch sizes.** (*Settle*, *Admit*) Nodes paid per Settle and
+6. **`VaultSettings` layout.** (*Settings*) Final once Deploy exists.
+7. **Batch sizes.** (*Settle*, *Admit*) Nodes paid per Settle and
    linked per Admit, from execution budget benchmarks.
 
 ### Assumptions to confirm
 
-10. **Reward withdrawal under Always Abstain.** (*Staking*) Conway
+8. **Reward withdrawal under Always Abstain.** (*Staking*) Conway
     rejects reward withdrawals from credentials not delegated to a
     DRep (`cips/CIP-0181`). `vault_stake` delegates to Always Abstain;
     that must be enough for Harvest to withdraw.
 
 ### Future work (not in v1)
 
-11. **Asymmetric Settings timing.** (*Settings*) Risk-reducing
+9. **Asymmetric Settings timing.** (*Settings*) Risk-reducing
     changes (pause, remove an adapter) take effect at once,
     risk-adding ones after `apply_delay`. contracts-library Settings
     applies one delay to every change, so this needs a library
     feature or our own logic.
 
-12. **Admin rotation.** (*Settings*) The admin credentials are fixed
+10. **Admin rotation.** (*Settings*) The admin credentials are fixed
     parameters of the Settings instance the vault pins. Rotating
     means a new vault, or an M-of-N script that manages its own
     signer set.
 
-13. **`max_request` cap.** (*Settle*) Cap the size of one queue
+11. **`max_request` cap.** (*Settle*) Cap the size of one queue
     entry, so one entry cannot hold up the queue for long. Splitting
     does not change the holder's place in line.
 
-14. **Partial fills.** (*Settle*) Left out to keep the contract
+12. **Partial fills.** (*Settle*) Left out to keep the contract
     simple.
 
-15. **Order/batcher-based lending protocols.** (*Adapters*) Need a
+13. **Order/batcher-based lending protocols.** (*Adapters*) Need a
     "funds in flight" state and a new stall mode.
 
-16. **Open-ended vaults.** (*Settings*) `maturity` is mandatory so
+14. **Open-ended vaults.** (*Settings*) `maturity` is mandatory so
     that Settings `Close` cannot strand the sponsor lock. An
     open-ended vault needs another answer, e.g. a guard script in
     Settings' `apply_auth` slot that refuses `Close` until the vault
     has wound down.
 
-17. **Junior exit windows.** (*Junior exits*) Junior entries settle
+15. **Junior exit windows.** (*Junior exits*) Junior entries settle
     only during fixed windows. A per-vault option alongside the
     notice period.
 
-18. **Juniors locked until maturity.** (*Junior exits*) The strongest
+16. **Juniors locked until maturity.** (*Junior exits*) The strongest
     buffer, with liquidity only by selling shares. Not viable as the
     only rule, because vaults may be very long-lived; a per-vault
     option.
 
-19. **Juniors wait only for earlier seniors.** (*Junior exits*) A
+17. **Juniors wait only for earlier seniors.** (*Junior exits*) A
     junior entry is payable when the senior list is empty or the
     senior head was requested after it. Ends starvation; seniors keep
     priority in value (the junior floor) but not in time.
 
-20. **Maximum junior wait.** (*Junior exits*) Seniors first, but a
+18. **Maximum junior wait.** (*Junior exits*) Seniors first, but a
     junior entry older than a `max_junior_wait` parameter is payable
     regardless. Bounds starvation.
+
+19. **Mark-to-market losses.** (*Recall*, *Junior exits*) v1
+    recognises a loss when realised, on recall, so holders who see a
+    loss coming can exit at the old share price before it is booked.
+    Re-valuing positions through their adapters on every settlement
+    closes that, but the price read at settlement can be manipulated.
+
+20. **Gradual yield release.** (*Harvest*) Booked yield goes into a
+    pending amount that flows into tranche values over a fixed
+    window, so a late depositor gets only what is released while they
+    hold. Costs: a term in the accounting identity, time-dependent
+    pricing, holders who leave mid-window forgo unreleased yield, and
+    yield still pending when the last holder exits would block Close
+    without a release rule.
+
+21. **Deposit orders.** (*Deposit*) A deposit waits in an order UTxO
+    and mints shares at the price after the next yield event. Closes
+    yield capture exactly, with no exit friction. Costs: a new UTxO
+    type, a fill transaction, and a rule for unfilled orders.
