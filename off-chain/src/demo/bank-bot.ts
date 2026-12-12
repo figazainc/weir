@@ -11,16 +11,16 @@ import { MeshWallet } from "@meshsdk/core";
 //   npx tsx src/demo/bank-bot.ts setup '{"sponsorLockAda":100}'
 //   npx tsx src/demo/bank-bot.ts tx '{"kind":"order","client":"Ana Pereira","amountAda":200}'
 //
-// Its mnemonic is BANK_MNEMONIC in .env.local, created on first use.
+// Its mnemonic is HEADLESS_DEMO_MNEMONIC in .env.local, created on first use.
 
 const SERVER = process.env.DEMO_URL ?? "http://localhost:8787";
 for (const path of [".env.local", ".env"]) if (existsSync(path)) loadDotenv({ path, override: false });
 
-let words = (process.env.BANK_MNEMONIC ?? "").trim();
+let words = (process.env.HEADLESS_DEMO_MNEMONIC ?? "").trim();
 if (!words) {
   words = (MeshWallet.brew(false, 256) as string[]).join(" ");
   const existing = existsSync(".env.local") ? readFileSync(".env.local", "utf8") : "";
-  appendFileSync(".env.local", `${existing.endsWith("\n") || existing === "" ? "" : "\n"}BANK_MNEMONIC=${words}\n`);
+  appendFileSync(".env.local", `${existing.endsWith("\n") || existing === "" ? "" : "\n"}HEADLESS_DEMO_MNEMONIC=${words}\n`);
 }
 const wallet = new MeshWallet({ networkId: 0, key: { type: "mnemonic", words: words.split(/\s+/) } });
 await wallet.init();

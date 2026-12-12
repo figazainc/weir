@@ -342,8 +342,28 @@ function bankWallet(snapshot: WalletSnapshot | undefined) {
  * a build that selects them is refused ("All inputs are spent"). A coin
  * whose transaction the indexer doesn't know yet is kept: it is too new.
  */
+// Coins our own submitted bank transactions spend. Until those confirm (and
+// a while after, while wallet and indexer catch up) the browser wallet still
+// lists them, and a second transaction built on them is refused.
+const bankInFlight = new Map<string, { action: string; refs: Set<string>; settledAt?: number }>();
+const IN_FLIGHT_GRACE_MS = 180_000;
+
+function inFlightRefs(): Set<string> {
+  const refs = new Set<string>();
+  for (const [hash, f] of bankInFlight) {
+    if (f.settledAt !== undefined && Date.now() - f.settledAt > IN_FLIGHT_GRACE_MS) bankInFlight.delete(hash);
+    else for (const r of f.refs) refs.add(r);
+  }
+  return refs;
+}
+
+/** The bank transaction still waiting for the chain, if any. */
+const confirming = () => [...bankInFlight.values()].find((f) => f.settledAt === undefined);
+
 async function liveBankWallet(snapshot: WalletSnapshot | undefined) {
-  const bank = bankWallet(snapshot);
+  const raw = bankWallet(snapshot);
+  const busyRefs = inFlightRefs();
+  const bank = { ...raw, utxos: raw.utxos.filter((u) => !busyRefs.has(`${u.input.txHash}#${u.input.outputIndex}`)) };
   const addresses = [...new Set(bank.utxos.map((u) => u.output.address))];
   const onChain = new Set(
     (await Promise.all(addresses.map((a) => provider.fetchAddressUTxOs(a))))
@@ -355,7 +375,10 @@ async function liveBankWallet(snapshot: WalletSnapshot | undefined) {
     if (onChain.has(`${u.input.txHash}#${u.input.outputIndex}`)) live.push(u);
     else if ((await provider.fetchUTxOs(u.input.txHash).catch(() => [])).length === 0) live.push(u);
   }
-  if (live.length === 0 && bank.utxos.length > 0)
+  const waiting = confirming();
+  if (live.length === 0 && waiting !== undefined)
+    throw new HttpError(409, `"${waiting.action}" is still confirming and is using this wallet's coins. Try again once it shows as done.`);
+  if (live.length === 0 && raw.utxos.length > 0)
     throw new HttpError(409, "Your wallet hasn't caught up with the chain yet: every coin it lists is already spent. Wait a minute (or reopen the wallet) and try again.");
   return { ...bank, utxos: live, wallet: { ...bank.wallet, getUtxos: async () => live } };
 }
@@ -381,16 +404,16 @@ function offer(p: PendingBuild) {
 // ## Demo bank wallet (DEMO_WALLET=1, for recordings)
 //
 // A CIP-30 wallet the page can connect to without an extension. Its key is
-// BANK_MNEMONIC from .env.local, held here; the page asks this server for
+// HEADLESS_DEMO_MNEMONIC from .env.local, held here; the page asks this server for
 // its UTxOs and signatures. Off unless DEMO_WALLET=1; the server only
 // listens on 127.0.0.1.
 
 const demoWallet =
-  process.env.DEMO_WALLET === "1" && (process.env.BANK_MNEMONIC ?? "").trim()
+  process.env.DEMO_WALLET === "1" && (process.env.HEADLESS_DEMO_MNEMONIC ?? "").trim()
     ? new MeshWallet({
         networkId: 0,
         fetcher: provider,
-        key: { type: "mnemonic", words: process.env.BANK_MNEMONIC!.trim().split(/\s+/) },
+        key: { type: "mnemonic", words: process.env.HEADLESS_DEMO_MNEMONIC!.trim().split(/\s+/) },
       })
     : undefined;
 if (demoWallet) await demoWallet.init();
@@ -709,7 +732,8 @@ async function status() {
 
 /** The bank wallet as the dashboard shows it: address, ADA and vault units. */
 async function walletInfo(snapshot: WalletSnapshot | undefined) {
-  const bank = await liveBankWallet(snapshot);
+  // For the header only: never fail, fall back to what the wallet says.
+  const bank = await liveBankWallet(snapshot).catch(() => bankWallet(snapshot));
   const total = (unit: string) =>
     bank.utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
   let units: Record<Tranche, bigint> | null = null;
@@ -1013,9 +1037,16 @@ async function submitForBank(body: { txHash?: string; witness?: string }) {
     throw new HttpError(400, errorText(error));
   }
   pending.delete(p.built.txHash);
+  const flight = {
+    action: p.detail ?? p.action,
+    refs: new Set(p.built.inputs.map((u) => `${u.txHash}#${u.outputIndex}`)),
+    settledAt: undefined as number | undefined,
+  };
+  bankInFlight.set(p.built.txHash, flight);
   entry.txHash = p.built.txHash;
   persist();
   void confirm(entry, p.built.txHash).then(() => {
+    flight.settledAt = Date.now();
     if (entry.status !== "confirmed") return;
     p.onSubmitted?.(p.built.txHash);
     persist();
@@ -1328,7 +1359,15 @@ const server = createServer(async (req, res) => {
     }
     if (route === "POST /api/wallet") return send(res, 200, await walletInfo(body.wallet as WalletSnapshot | undefined));
     if (route === "POST /api/clients") return send(res, 200, addClient(body));
-    if (route === "POST /api/bank/build") return send(res, 200, await buildForBank(body as BankBody));
+    if (route === "POST /api/bank/build") {
+      try {
+        return send(res, 200, await buildForBank(body as BankBody));
+      } catch (error) {
+        const waiting = confirming();
+        if (waiting === undefined || error instanceof HttpError) throw error;
+        throw new HttpError(409, `"${waiting.action}" is still confirming and holds some of this wallet's coins, so there isn't enough free to build this. Try again once it shows as done. (${errorText(error)})`);
+      }
+    }
     if (route === "POST /api/bank/submit") return send(res, 200, await submitForBank(body));
     const operator = url.pathname.match(/^\/api\/operator\/([a-z-]+)$/);
     if (operator !== null) {
