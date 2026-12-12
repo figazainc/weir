@@ -1,5 +1,6 @@
-//// Vault transitions, checked once per transaction by the `vault`
-//// script's withdraw handler (`vault_logic` in `spec/vault.md`).
+//// Vault transitions, checked by the four logic scripts
+//// (`validators/logic.ak`). The `vault` withdraw handler runs only the
+//// shared `guards` and requires the action's logic script.
 ////
 //// Every transition sees the whole transaction. It requires an exact
 //// set of `vault` inputs, `vault` outputs and `vault`-policy mints, so
@@ -268,8 +269,7 @@ fn stakes_vault(tx: Transaction, wiring: Wiring, recorded: Int) -> Bool {
 }
 
 /// The genesis UTxO: at the vault address, holding the marker and
-/// lovelace only (the sponsor's), with no datum. No transition accepts
-/// it as an input, so it is never spent.
+/// lovelace only (the sponsor's), with no datum. Only Close spends it.
 fn is_genesis_output(output: Output, wiring: Wiring) -> Bool {
   and {
     output.address == vault_address(wiring),
@@ -300,8 +300,6 @@ fn is_empty_root(output: Output, wiring: Wiring, tranche: Tranche) -> Bool {
     _ -> False
   }
 }
-
-// ## Deposit
 
 // ## Deposit orders
 
@@ -683,6 +681,10 @@ pub fn place_order(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool
 /// Return an unfilled order to its owner: authorized by the owner's
 /// payment credential, or by anyone from `expires_at` on. Reads no
 /// state, so it works while paused, after wind-down and after Close.
+///
+/// The refund is tagged with the order's outref, so one output cannot
+/// satisfy the Cancel of two equal orders at different vaults (double
+/// satisfaction: the submitter would keep the other deposit).
 pub fn cancel(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
   expect [input] = vault_inputs(tx, wiring)
   let (order, _) = order_from_output(input.output, params, wiring)
@@ -697,7 +699,7 @@ pub fn cancel(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
       order_token_name,
       -1,
     ),
-    refund.datum == NoDatum,
+    refund.datum == InlineDatum(input.output_reference),
     refund.reference_script == None,
     or {
       interval.is_entirely_after(tx.validity_range, order.expires_at - 1),

@@ -1,7 +1,7 @@
 //// TEST ONLY. A fake lending protocol and its adapter, for devnet and
 //// testnet. Never allow-list them on mainnet: the admin can mint
 //// receipts and set the pool's books at will. See `spec/vault.md`,
-//// *Adapters*, *Fake protocol*.
+//// *Adapters*, *Test protocol*.
 ////
 //// The pool is one UTxO holding the pool NFT and its liquid lovelace.
 //// Receipts are fungible tokens under the same policy. A receipt's

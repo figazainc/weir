@@ -2875,14 +2875,15 @@ test place_order_rejects_two_order_tokens() fail {
 // ## Cancel
 
 fn cancel_tx() -> Transaction {
+  let input = order_input(order_of(Senior, maturity), 100_000_000, 0)
   Transaction {
     ..logic_tx(),
-    inputs: [order_input(order_of(Senior, maturity), 100_000_000, 0)],
+    inputs: [input],
     outputs: [
       Output {
         address: depositor,
         value: assets.from_lovelace(102_000_000),
-        datum: NoDatum,
+        datum: InlineDatum(input.output_reference),
         reference_script: None,
       },
     ],
@@ -2929,6 +2930,55 @@ test cancel_rejects_refund_elsewhere() fail {
   expect [refund] = tx.outputs
   let refund = Output { ..refund, address: owner }
   validate(params(), wiring, Cancel, Transaction { ..tx, outputs: [refund] })
+}
+
+test cancel_rejects_untagged_refund() fail {
+  let tx = cancel_tx()
+  expect [refund] = tx.outputs
+  let refund = Output { ..refund, datum: NoDatum }
+  validate(params(), wiring, Cancel, Transaction { ..tx, outputs: [refund] })
+}
+
+/// Two equal expired orders at different vaults, one refund: the
+/// other vault's Cancel must not accept it, or the submitter keeps
+/// the second deposit.
+test cancel_rejects_refund_shared_across_vaults() fail {
+  let tx = cancel_tx()
+  let other = Wiring {
+    ..wiring,
+    own: #"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+  }
+  expect [ours] = tx.inputs
+  let theirs = Input {
+    output_reference: OutputReference {
+      ..ours.output_reference,
+      output_index: 7,
+    },
+    output: Output {
+      ..ours.output,
+      address: Address {
+        ..ours.output.address,
+        payment_credential: Script(other.own),
+      },
+      value: assets.add(
+        assets.add(ours.output.value, wiring.own, order_token_name, -1),
+        other.own,
+        order_token_name,
+        1,
+      ),
+    },
+  }
+  let both = Transaction {
+    ..tx,
+    inputs: [ours, theirs],
+    extra_signatories: [],
+    validity_range: interval.between(maturity, maturity + 60_000),
+    mint: assets.add(tx.mint, other.own, order_token_name, -1),
+  }
+  and {
+    validate(params(), wiring, Cancel, both),
+    validate(params(), other, Cancel, both),
+  }
 }
 
 test cancel_rejects_two_orders() fail {

@@ -89,7 +89,8 @@ pub type VaultParams {
   /// Minimum age of a node before Settle may pay it, so owners and
   /// keepers can link older nodes first.
   admit_delay: Int,
-  /// Widest validity range accepted on a request transaction.
+  /// Widest validity range accepted on Request, Fill, Deploy and
+  /// Recall.
   max_validity_width: Int,
   /// Who may fill deposit orders. Settings' `operator` replaces it when
   /// the vault has Settings.
@@ -299,7 +300,8 @@ pub type VaultState {
   junior_value: Int,
   /// The position at each adapter, by adapter hash.
   deployed: Pairs<ScriptHash, Position>,
-  /// Receives the sponsor lock and `min_utxo` at the end of wind-down.
+  /// Receives the sponsor lock at Release, and `min_utxo`,
+  /// `stake_deposit` and the last rewards at Close.
   sponsor: Address,
   /// Junior shares booked to the sponsor but not minted until release.
   sponsor_locked: Int,
@@ -311,7 +313,8 @@ pub type VaultState {
   wound_down: Bool,
 }
 
-/// Redeemer of the `vault` withdraw handler (`vault_logic`).
+/// Redeemer of the `vault` withdraw handler, passed on to the logic
+/// script in `LogicCall`.
 pub type VaultAction {
   Create
   /// The operator fills deposit orders into the state: mints shares to
@@ -338,10 +341,11 @@ pub type VaultAction {
   Harvest
   /// Locks a deposit in an order UTxO for the operator to fill.
   PlaceOrder
-  /// Returns an unfilled order to its owner, who must authorize it.
+  /// Returns an unfilled order to its owner. The owner authorizes it,
+  /// or anyone may once the order has expired.
   Cancel
   /// The operator moves reserve into `adapter`'s protocol. Only while
-  /// no queue entry is payable.
+  /// no queue entry is payable or waiting on a Recall.
   Deploy { adapter: ScriptHash }
   /// Anyone moves funds back from `adapter`'s protocol, booking the
   /// gain or loss, and pays the queue as Fill does.

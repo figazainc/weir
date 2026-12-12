@@ -58,7 +58,7 @@ import {
 import { type NodeProvider, waitForTx } from "./node.js";
 
 // Off-chain side of the vault scripts (spec/vault.md, *Script wiring*,
-// *Create*, *Deposit*). Field order of every Data encoding must match
+// *Create*, *Fill*). Field order of every Data encoding must match
 // on-chain `weir/types`.
 //
 // No Node-only dependencies: safe to import from a browser bundle.
@@ -679,7 +679,7 @@ const SIZING_INT = 2n ** 64n - 1n;
 
 /**
  * The state UTxO's `min_utxo`, sized at Create for the largest state
- * it can reach (spec *min-UTxO headroom*): `max_deployed_entries`
+ * it can reach (spec *State UTxO headroom*): `max_deployed_entries`
  * positions, each holding a receipt token under its own policy with
  * the longest allowed asset names, the vault asset held, and every
  * integer at `SIZING_INT`. The draft is for sizing only.
@@ -1578,7 +1578,16 @@ export async function cancelOrder(
       assets: { [ORDER_TOKEN]: -1n },
     }),
     ...vaultLogic(scripts, "orders", cancelAction()),
-    output({ address: item.order.owner, value: refund }),
+    // Tagged with the order's outref: one refund cannot satisfy two
+    // vaults' Cancels (spec *Cancel*).
+    output({
+      address: item.order.owner,
+      value: refund,
+      datum: {
+        type: "inline",
+        data: outputRefToData(item.utxo.input),
+      },
+    }),
     ...(expired
       ? [
           validity({

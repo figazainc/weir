@@ -68,7 +68,7 @@ parentheses refer to `vault.md`.
     capture exactly, with no exit friction; every deposit waits up to
     an epoch.
 
-14. **Integer cap on the state.** (*Vault state*) Refuse any state
+14. **Integer cap on the state.** (*State UTxO headroom*) Refuse any state
     output holding an integer at or above 2^64, so the deposit that
     would push a share total past the sizing fails, not a later
     exit. Cost: a tranche whose price has collapsed takes only

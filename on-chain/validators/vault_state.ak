@@ -6,7 +6,7 @@
 //// that script), so minting it into a `vault` UTxO forces the vault's
 //// Create checks. This alone does not stop forgery: whoever spends
 //// `seed` can mint it into a script of their own and later move it to
-//// the vault address. Deposit requires the genesis marker for that
+//// the vault address. Fill requires the genesis marker for that
 //// reason (spec *Script wiring*, step 1).
 ////
 //// Burning is always accepted: burning needs the NFT's UTxO spent, and
