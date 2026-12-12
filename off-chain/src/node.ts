@@ -60,16 +60,24 @@ export type EnvResult =
  * Connecting to Demeter (INDEXER_URL absent): requires DEMETER_API_KEY and
  * MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
  * default preview).
+ *
+ * With `role`, the wallet is `MNEMONIC_<ROLE>` (e.g. `MNEMONIC_SPONSOR`),
+ * falling back to `MNEMONIC`.
  */
 export function loadEnv(
   envFiles = ["../.env", ".env.local", ".env"],
+  role?: string,
 ): EnvResult {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
   const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
+  const roleVar = role === undefined ? undefined : mnemonicVar(role);
+  const mnemonicRaw =
+    (roleVar === undefined ? undefined : process.env[roleVar]) ??
+    process.env.MNEMONIC ??
+    "";
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
 
   const missing: string[] = [];
@@ -91,7 +99,8 @@ export function loadEnv(
   }
 
   // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
+  if (!mnemonicRaw.trim())
+    missing.push(roleVar === undefined ? "MNEMONIC" : `${roleVar} (or MNEMONIC)`);
   if (missing.length > 0) return { ok: false, missing };
 
   return {
@@ -103,6 +112,11 @@ export function loadEnv(
       mnemonic: mnemonicRaw.trim().split(/\s+/),
     },
   };
+}
+
+/** The environment variable holding `role`'s mnemonic: `MNEMONIC_<ROLE>`. */
+export function mnemonicVar(role: string): string {
+  return `MNEMONIC_${role.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
 }
 
 /** Construct the chain provider described by the resolved environment. */

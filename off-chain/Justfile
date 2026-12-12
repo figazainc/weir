@@ -26,27 +26,29 @@ build: _install
 test: _install
     @npm run --silent test
 
-# Status: the loaded blueprint, env readiness and the current Settings value.
-dev: _install
-    npm run start
+# Status: the network, the wallet and what is deployed.
+dev: (cli "status")
 
-# Launch the vault's Settings instance (deposits unpaused, no adapters), owned
-# by your wallet's key, and save it to settings.json. <stake_pool> is the pool
-# id in hex (56 chars); <delay> is the minimum ms between proposing a change
-# and applying it. Submits to the local devnet if one is running (INDEXER_URL
-# in ../.env), else to Demeter (needs DEMETER_API_KEY). Needs MNEMONIC either
-# way — see .env.example.
-settings-init stake_pool delay="0": _install
-    npx tsx src/cli.ts settings-init {{stake_pool}} {{delay}}
+# Re-bundles the blueprint first, so the CLI never runs stale scripts.
+# Submits to the local devnet if one is running (INDEXER_URL in ../.env),
+# else to Demeter (DEMETER_API_KEY). Wallets: MNEMONIC_<ROLE> per role,
+# else MNEMONIC; see .env.example. `just cli help` lists the commands.
+# Vault CLI: one command per transaction, for testnet e2e testing.
+cli *args: _install
+    @npm run --silent bundle-blueprint
+    @npx tsx src/cli.ts {{args}}
 
-# Pause deposits and deployments: propose deposits_paused = true, then apply
-# it. Exits are never paused.
-pause: _install
-    npx tsx src/cli.ts pause
+# <stake_pool> is the pool id in hex (56 chars); <delay> the minimum time
+# between proposing a change and applying it (ms, or 30s, 10m, 1h).
+# Launch the vault's Settings instance, owned by the admin role's key.
+settings-init stake_pool delay="0": (cli "settings-init" stake_pool delay)
 
-# Unpause deposits: propose deposits_paused = false, then apply it.
-unpause: _install
-    npx tsx src/cli.ts unpause
+# Exits are never paused.
+# Pause deposits and deployments: propose, wait out the delay, apply.
+pause: (cli "pause")
+
+# Unpause deposits: propose, wait out the delay, apply.
+unpause: (cli "unpause")
 
 clean:
     @rm -rf node_modules dist

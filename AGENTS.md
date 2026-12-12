@@ -92,6 +92,10 @@ Settle, Harvest, WindDown, Release, Close, Deploy and Recall. Deposits
 are orders the operator fills; every Fill and Recall must also pay the
 queue. `fake_lending` (on-chain and `off-chain/src/fake_lending.ts`)
 is a test-only protocol; never allow-list it on mainnet.
+`off-chain/src/cli.ts` (`just -f off-chain/Justfile cli help`) wraps
+each builder as a command for testnet end-to-end testing, with
+per-role wallets (`MNEMONIC_<ROLE>`) and a `deployment.<network>.json`
+file; see the README.
 
 The vault's admin controls (`VaultSettings`) live in a Settings instance
 from the [contracts-library](https://github.com/input-output-hk/contracts-library)

@@ -63,12 +63,46 @@ ships precompiled in `@contracts-library/meshjs`, so it isn't in
 `blueprint/plutus.json`. Drive it from the off-chain component:
 
 ```bash
-just -f off-chain/Justfile settings-init <stake-pool-hex>  # saves settings.json
-just -f off-chain/Justfile pause                           # deposits_paused = true
+just -f off-chain/Justfile settings-init <stake-pool-hex> [delay]
+just -f off-chain/Justfile pause                  # deposits_paused = true
 just -f off-chain/Justfile unpause
 ```
 
 The library is pre-release and not audited: its behavior and script hashes may change between v0.x versions.
+
+## Testnet end-to-end: the vault CLI
+
+`just -f off-chain/Justfile cli <command>` runs one vault transaction per
+command, on preview (or a local devnet when one is up). `cli help` lists
+them. Each command signs with a role's wallet: `MNEMONIC_<ROLE>` in
+`off-chain/.env.local` (sponsor, operator, admin, keeper, pool,
+depositor, or any name), falling back to `MNEMONIC`; `--as <role>` picks
+another. What is deployed is saved in
+`off-chain/deployment.<network>.json`. `--dry-run` builds and evaluates
+without submitting; `--expect-fail` passes only if the transaction is
+rejected, for negative tests.
+
+A run, with `c` for `just -f off-chain/Justfile cli`:
+
+```bash
+c wallets                                  # addresses to fund from the faucet
+c settings-init <pool-hex> 10m             # optional admin
+c pool-init                                # TEST ONLY fake lending pool
+c settings-propose --adapter fake:600 && c settings-apply --wait
+c vault-init --adapter fake:600 --admit-delay 5m --junior-notice 10m --maturity +2d
+c vault-publish && c vault-register        # paid by keeper, not the sponsor
+c vault-create --lock 100 && c vault-verify
+c order junior 300 && c order senior 1000 && c fill
+c request senior 200000000 && c admit senior && c settle --wait
+c deploy 500 && c pool-adjust --claim 380  # a loss at the pool
+c request senior 700000000 && c admit senior && c recall
+c settings-propose --wind-down true && c settings-apply --wait && c wind-down
+c release && c request junior all && c admit junior && c settle --wait
+c close
+```
+
+Harvest needs real staking rewards, which arrive about two epochs after
+Create's delegation (two days on preview).
 
 ## Devnet: Yaci DevKit
 

@@ -684,7 +684,7 @@ const SIZING_INT = 2n ** 64n - 1n;
  * the longest allowed asset names, the vault asset held, and every
  * integer at `SIZING_INT`. The draft is for sizing only.
  */
-async function sponsorMinUtxo(
+export async function sponsorMinUtxo(
   fetcher: IFetcher,
   scripts: VaultScripts,
   params: VaultParams,

@@ -1,210 +1,152 @@
-import { deserializeAddress } from "@meshsdk/core";
-
-import { bundledBlueprint, hasBundledBlueprint } from "./blueprint.js";
-import {
-  type ChainEnv,
-  createSettingsFromEnv,
-  createWalletFromEnv,
-  DEPLOYMENT_FILE,
-  loadDeployment,
-  loadEnv,
-  resolveNetwork,
-  saveDeployment,
-  topupOnDevnet,
-  waitForTx,
-  waitUntil,
-} from "./node.js";
-import { launchSettings, type VaultSettings } from "./settings.js";
-
-// Runnable entry point for `just dev` / `npm start` and the Settings commands.
-// It submits real transactions when the required environment variables are
-// present, and degrades to guidance otherwise.
+// Vault CLI, for testnet end-to-end testing: one command per transaction,
+// plus read-only views. Each command signs with a role's wallet
+// (`MNEMONIC_<ROLE>`, falling back to `MNEMONIC`; `--as <role>` picks
+// another). What it deploys is saved in `deployment.<network>.json`.
 //
-//   npm start                                              # status
-//   npx tsx src/cli.ts settings-init <stakePoolHex> [delayMs]
-//   npx tsx src/cli.ts pause | unpause                     # deposits_paused
+//   npx tsx src/cli.ts help
+//   npx tsx src/cli.ts <command> [args] [--as <role>] [--dry-run] [--expect-fail]
 
-function printBlueprint(): void {
-  if (!hasBundledBlueprint()) {
-    console.log("No blueprint bundled.");
-    console.log("Build the on-chain component first:  just -f ../on-chain/Justfile build");
-    return;
-  }
-  const titles = bundledBlueprint!.validators.map((v) => v.title);
-  console.log(`Bundled blueprint: ${titles.length} validator(s)`);
-  for (const title of titles) console.log(`  ${title}`);
-}
+import { parseArgs } from "node:util";
 
-function describe(settings: VaultSettings): string {
-  return [
-    `deposits_paused = ${settings.depositsPaused}`,
-    `wind_down = ${settings.windDown}`,
-    `stake_pool = ${settings.stakePool}`,
-    `adapters = ${settings.adapters.length}`,
-  ].join(", ");
-}
+import { hasBundledBlueprint } from "./blueprint.js";
+import { loadEnv, waitUntil } from "./node.js";
+import { VaultSettingsInstance } from "./settings.js";
+import { adminCommands } from "./cli/admin.js";
+import { type Command } from "./cli/command.js";
+import {
+  connect,
+  describeError,
+  type GlobalOptions,
+  iso,
+  NotSubmitted,
+  requireSettings,
+  submit,
+  txInput,
+} from "./cli/context.js";
+import { inspectCommands } from "./cli/inspect.js";
+import { vaultCommands } from "./cli/vault.js";
 
-async function printStatus(): Promise<void> {
-  printBlueprint();
-  console.log("");
-
-  const env = loadEnv();
-  if (!env.ok) {
-    console.log("To submit transactions, set the following (see .env.example):");
-    for (const key of env.missing) console.log(`  - ${key}`);
-    return;
-  }
-
-  const deployment = loadDeployment();
-  if (deployment === null) {
-    console.log("Environment ready. No Settings instance yet; launch one with:");
-    console.log("  npx tsx src/cli.ts settings-init <stakePoolHex>");
-    return;
-  }
-  const { settings } = await createSettingsFromEnv({ env: env.env, deployment });
-  try {
+/** Propose `deposits_paused = paused`, wait out the delay, apply. */
+const setPaused = (paused: boolean): Command => ({
+  name: paused ? "pause" : "unpause",
+  usage: "",
+  summary: `${paused ? "Pause" : "Unpause"} deposits and deployments: propose, wait, apply.`,
+  role: "admin",
+  async run(ctx) {
+    const settings = new VaultSettingsInstance({
+      ...txInput(ctx),
+      deployment: requireSettings(ctx),
+    });
     const state = await settings.read();
-    console.log(`Settings: ${describe(state.current)}`);
-    if (state.pending) {
-      const at = new Date(state.pending.applyAfter).toISOString();
-      console.log(`  pending (apply after ${at}): ${describe(state.pending.next)}`);
-    }
-  } catch (err) {
-    console.log(err instanceof Error ? err.message : String(err));
-  }
-}
-
-function requireEnv(): ChainEnv {
-  const env = loadEnv();
-  if (!env.ok) {
-    throw new Error(
-      `Missing required configuration: ${env.missing.join(", ")}. See .env.example.`,
-    );
-  }
-  return env.env;
-}
-
-async function connect() {
-  const env = requireEnv();
-  const deployment = loadDeployment();
-  if (deployment === null) {
-    throw new Error(
-      `No Settings instance (${DEPLOYMENT_FILE} missing). Launch one first: ` +
-        "npx tsx src/cli.ts settings-init <stakePoolHex>",
-    );
-  }
-  return createSettingsFromEnv({ env, deployment });
-}
-
-async function settingsInit(stakePool: string, applyDelay: number): Promise<void> {
-  const env = requireEnv();
-  const { wallet, provider } = await createWalletFromEnv(env);
-
-  // On a local devnet, top the wallet up from the faucet so a fresh wallet has
-  // funds + collateral. Amount is in ADA. No-op (and not needed) on Blockfrost.
-  const address = await wallet.getChangeAddress();
-  if (await topupOnDevnet(provider, address, "10000")) {
-    console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-  }
-
-  const initial: VaultSettings = {
-    depositsPaused: false,
-    adapters: [],
-    windDown: false,
-    stakePool,
-    // The admin wallet fills deposit orders until Settings names another.
-    operator: { kind: "key", hash: deserializeAddress(address).pubKeyHash },
-  };
-  const { built, deployment } = await launchSettings({
-    provider,
-    wallet,
-    network: await resolveNetwork(env, provider),
-    applyDelay,
-    initial,
-  });
-  await built.sign();
-  await built.submit();
-  const { txHash } = built;
-  await waitForTx(provider, txHash, address);
-  saveDeployment(deployment);
-
-  console.log(`Settings launched: ${describe(initial)}.`);
-  console.log(`  tx: ${txHash}`);
-  console.log(`  saved to ${DEPLOYMENT_FILE}.`);
-}
-
-async function setDepositsPaused(paused: boolean): Promise<void> {
-  const { settings, provider, wallet } = await connect();
-  const address = await wallet.getChangeAddress();
-
-  // The settings validator rejects a proposal that doesn't change the value.
-  const state = await settings.read();
-  if (state.current.depositsPaused === paused && state.pending === null) {
-    console.log(`Already deposits_paused = ${paused}; nothing to do.`);
-    return;
-  }
-
-  let applyAfter: number;
-  if (state.pending?.next.depositsPaused === paused) {
-    applyAfter = state.pending.applyAfter;
-    console.log(`deposits_paused = ${paused} is already proposed; applying it.`);
-  } else {
-    const next = { ...state.current, depositsPaused: paused };
-    const proposal = await settings.propose(next);
-    await proposal.built.sign();
-    await proposal.built.submit();
-    const proposeTx = proposal.built.txHash;
-    console.log(`Proposed deposits_paused = ${paused}.`);
-    console.log(`  tx: ${proposeTx}`);
-    await waitForTx(provider, proposeTx, address);
-    applyAfter = proposal.applyAfter;
-  }
-
-  console.log(`Waiting until ${new Date(applyAfter).toISOString()} to apply it…`);
-  await waitUntil(provider, applyAfter);
-
-  const apply = await settings.apply();
-  await apply.sign();
-  await apply.submit();
-  const applyTx = apply.txHash;
-  await waitForTx(provider, applyTx, address);
-  console.log(`Applied: deposits_paused = ${paused}.`);
-  console.log(`  tx: ${applyTx}`);
-}
-
-const POOL_ID_HEX = /^[0-9a-f]{56}$/;
-
-async function main(): Promise<void> {
-  const [command, ...args] = process.argv.slice(2);
-
-  switch (command) {
-    case undefined:
-    case "status":
-      await printStatus();
-      break;
-    case "settings-init": {
-      const stakePool = (args[0] ?? "").toLowerCase();
-      const delay = Number(args[1] ?? "0");
-      if (!POOL_ID_HEX.test(stakePool) || !Number.isSafeInteger(delay) || delay < 0) {
-        throw new Error("usage: settings-init <stakePoolHex (56 hex chars)> [applyDelayMs]");
+    let applyAfter: number;
+    if (state.pending?.next.depositsPaused === paused) {
+      applyAfter = state.pending.applyAfter;
+    } else {
+      if (state.current.depositsPaused === paused && state.pending === null) {
+        console.log(`Already deposits_paused = ${paused}.`);
+        return;
       }
-      await settingsInit(stakePool, delay);
-      break;
+      const proposal = await settings.propose({ ...state.current, depositsPaused: paused });
+      await submit(ctx, proposal.built, `propose deposits_paused = ${paused}`);
+      applyAfter = proposal.applyAfter;
     }
-    case "pause":
-      await setDepositsPaused(true);
-      break;
-    case "unpause":
-      await setDepositsPaused(false);
-      break;
-    default:
-      throw new Error(
-        `Unknown command "${command}". Use: status | settings-init | pause | unpause`,
-      );
+    console.log(`Waiting until ${iso(applyAfter)}…`);
+    await waitUntil(ctx.provider, applyAfter);
+    await submit(ctx, await settings.apply(), `apply deposits_paused = ${paused}`);
+  },
+});
+
+const COMMANDS: Command[] = [
+  ...inspectCommands,
+  ...adminCommands,
+  setPaused(true),
+  setPaused(false),
+  ...vaultCommands,
+];
+
+const GLOBAL = {
+  as: { type: "string" },
+  deployment: { type: "string" },
+  "dry-run": { type: "boolean" },
+  "expect-fail": { type: "boolean" },
+  verbose: { type: "boolean" },
+  help: { type: "boolean" },
+} as const;
+
+function help(): void {
+  console.log(`Usage: cli <command> [args] [options]
+
+Global options:
+  --as <role>          sign with MNEMONIC_<ROLE> (else MNEMONIC)
+  --deployment <file>  default deployment.<network>.json
+  --dry-run            build and evaluate, do not submit
+  --expect-fail        succeed only if the transaction is rejected; never submits
+  --verbose            full error output
+
+Commands (default role in brackets):`);
+  for (const c of COMMANDS) {
+    console.log(`  ${c.name} ${c.usage}`.trimEnd());
+    console.log(`      ${c.summary} [${c.role}]`);
   }
+  if (!hasBundledBlueprint()) console.log("\nNo blueprint bundled: run `just build` first.");
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+async function main(): Promise<number> {
+  const [name, ...rest] = process.argv.slice(2);
+  if (name === undefined || name === "help" || name === "--help") {
+    help();
+    return 0;
+  }
+  const command = COMMANDS.find((c) => c.name === name);
+  if (command === undefined) {
+    console.error(`Unknown command "${name}". Run: cli help`);
+    return 2;
+  }
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: { ...GLOBAL, ...(command.options ?? {}) },
+    allowPositionals: true,
+  });
+  if (values.help === true) {
+    console.log(`${command.name} ${command.usage}\n  ${command.summary}`);
+    return 0;
+  }
+  const opts: GlobalOptions = {
+    as: values.as as string | undefined,
+    deployment: values.deployment as string | undefined,
+    dryRun: values["dry-run"] === true,
+    expectFail: values["expect-fail"] === true,
+    verbose: values.verbose === true,
+  };
+
+  loadEnv(); // Load the dotenv files, so roles are visible.
+  try {
+    const ctx = await connect(opts, command.role);
+    await command.run(ctx, positionals, values);
+  } catch (error) {
+    if (error instanceof NotSubmitted) {
+      if (!opts.expectFail) return 0;
+      console.error("UNEXPECTED: the transaction was accepted (not submitted).");
+      return 1;
+    }
+    if (opts.expectFail) {
+      console.log(`Rejected as expected:\n  ${describeError(error, opts.verbose)}`);
+      return 0;
+    }
+    console.error(describeError(error, opts.verbose));
+    return 1;
+  }
+  if (opts.expectFail) {
+    console.error("UNEXPECTED: the command succeeded.");
+    return 1;
+  }
+  return 0;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (error) => {
+    console.error(describeError(error, true));
+    process.exit(1);
+  },
+);
