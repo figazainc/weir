@@ -18,19 +18,19 @@ use cardano/certificate.{
   UnregisterCredential,
 }
 use cardano/transaction.{
-  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
+  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, Withdraw,
 }
 use contracts_library/authorization
 use weir/settings
 use weir/types.{
-  Admit, Cancel, Close, Create, DepositOrder, Fill, Harvest, Junior, PlaceOrder,
-  QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release, Request,
-  Senior, Settle, Tranche, VaultAction, VaultAsset, VaultParams, VaultState,
-  WindDown, bps_denominator, genesis_token_name, is_lovelace, is_payable_address,
-  is_request_time, junior_token_name, lovelace, order_token_name,
-  params_are_valid, position, queue_end, queue_node_key, queue_node_name,
-  queue_root_name, queue_unlinked, senior_token_name, share_token_name,
-  sorts_before, state_token_name,
+  Admit, Cancel, Close, Create, DepositOrder, Fill, Harvest, Junior, LogicCall,
+  PlaceOrder, QueueElement, QueueEntry, QueueLink, QueueNode, QueueRoot, Release,
+  Request, Senior, Settle, Tranche, VaultAction, VaultAsset, VaultParams,
+  VaultState, WindDown, bps_denominator, genesis_token_name, is_lovelace,
+  is_payable_address, is_request_time, junior_token_name, lovelace,
+  order_token_name, params_are_valid, position, queue_end, queue_node_key,
+  queue_node_name, queue_root_name, queue_unlinked, senior_token_name,
+  share_token_name, sorts_before, state_token_name,
 }
 
 /// Script hashes the vault logic is wired to. All are parameters of
@@ -58,18 +58,52 @@ pub fn logic_runs(tx: Transaction, own: ScriptHash) -> Bool {
   pairs.has_key(tx.withdrawals, Script(own))
 }
 
-/// Check `action` against `tx`. Only Create may mint the state NFT and
-/// only Close may burn it; every other transition leaves it alone.
+/// The logic scripts: each checks one group of actions. Splitting
+/// keeps every script under the ledger's transaction size limit.
+pub type LogicScripts {
+  /// Request, Admit, Settle.
+  queue: ScriptHash,
+  /// PlaceOrder, Fill, Cancel.
+  orders: ScriptHash,
+  /// Create, WindDown, Release, Close, Harvest.
+  lifecycle: ScriptHash,
+}
+
+/// The logic script that checks `action`.
+pub fn logic_for(logic: LogicScripts, action: VaultAction) -> ScriptHash {
+  when action is {
+    Request { .. } | Admit { .. } | Settle { .. } -> logic.queue
+    PlaceOrder | Fill | Cancel -> logic.orders
+    Create | WindDown | Release | Close | Harvest -> logic.lifecycle
+  }
+}
+
+/// What the `vault` withdraw handler checks: the guards every action
+/// shares, and that `action`'s logic script runs in `tx` with exactly
+/// this vault's hash and the same action. Binding the redeemer stops a
+/// logic run for another vault, or another action, from counting.
+pub fn delegates(
+  wiring: Wiring,
+  logic: LogicScripts,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  let call: Data = LogicCall { vault: wiring.own, action }
+  and {
+    guards(wiring, action, tx),
+    pairs.get_first(tx.redeemers, Withdraw(Script(logic_for(logic, action)))) == Some(
+      call,
+    ),
+  }
+}
+
+/// Only Create may mint the state NFT and only Close may burn it;
+/// every other transition leaves it alone.
 ///
 /// Only Harvest and Close may withdraw `vault_stake` rewards: Harvest
 /// books them as yield, Close pays the last of them to the sponsor.
 /// Otherwise any transaction builder could take them.
-pub fn validate(
-  params: VaultParams,
-  wiring: Wiring,
-  action: VaultAction,
-  tx: Transaction,
-) -> Bool {
+pub fn guards(wiring: Wiring, action: VaultAction, tx: Transaction) -> Bool {
   and {
     when action is {
       Harvest | Close -> True
@@ -80,19 +114,72 @@ pub fn validate(
       Close -> [Pair(state_token_name, -1)]
       _ -> []
     },
-    when action is {
-      Create -> create(params, wiring, tx)
-      Fill -> fill(params, wiring, tx)
-      Request { tranche, seed } -> request(params, wiring, tranche, seed, tx)
-      Admit { tranche } -> admit(wiring, tranche, tx)
-      Settle { tranche } -> settle(params, wiring, tranche, tx)
-      WindDown -> wind_down(params, wiring, tx)
-      Release -> release(params, wiring, tx)
-      Close -> close(wiring, tx)
-      Harvest -> harvest(params, wiring, tx)
-      PlaceOrder -> place_order(params, wiring, tx)
-      Cancel -> cancel(params, wiring, tx)
-    },
+  }
+}
+
+/// Queue logic: Request, Admit, Settle. Any other action fails.
+pub fn validate_queue(
+  params: VaultParams,
+  wiring: Wiring,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  when action is {
+    Request { tranche, seed } -> request(params, wiring, tranche, seed, tx)
+    Admit { tranche } -> admit(wiring, tranche, tx)
+    Settle { tranche } -> settle(params, wiring, tranche, tx)
+    _ -> False
+  }
+}
+
+/// Order logic: PlaceOrder, Fill, Cancel. Any other action fails.
+pub fn validate_orders(
+  params: VaultParams,
+  wiring: Wiring,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  when action is {
+    PlaceOrder -> place_order(params, wiring, tx)
+    Fill -> fill(params, wiring, tx)
+    Cancel -> cancel(params, wiring, tx)
+    _ -> False
+  }
+}
+
+/// Lifecycle logic: Create, WindDown, Release, Close, Harvest. Any
+/// other action fails.
+pub fn validate_lifecycle(
+  params: VaultParams,
+  wiring: Wiring,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  when action is {
+    Create -> create(params, wiring, tx)
+    WindDown -> wind_down(params, wiring, tx)
+    Release -> release(params, wiring, tx)
+    Close -> close(wiring, tx)
+    Harvest -> harvest(params, wiring, tx)
+    _ -> False
+  }
+}
+
+/// The guards plus the action's logic, as one check (tests).
+pub fn validate(
+  params: VaultParams,
+  wiring: Wiring,
+  action: VaultAction,
+  tx: Transaction,
+) -> Bool {
+  and {
+    guards(wiring, action, tx),
+    validate_queue(params, wiring, action, tx) || validate_orders(
+      params,
+      wiring,
+      action,
+      tx,
+    ) || validate_lifecycle(params, wiring, action, tx),
   }
 }
 

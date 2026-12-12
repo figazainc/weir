@@ -25,6 +25,11 @@ import {
   placeOrder,
   readOrders,
   payableFrom,
+  PUBLISH_BATCHES,
+  publishedReferences,
+  publishScripts,
+  type VaultScripts,
+  withReferences,
   LOVELACE,
   readQueue,
   readVault,
@@ -80,6 +85,26 @@ async function submit(built: BuiltTx, provider: YaciProvider): Promise<void> {
 }
 
 type DepositInput = Parameters<typeof fillOrders>[0];
+
+/**
+ * Publish every script as a reference UTxO and use them from there,
+ * so no transaction carries a script inline.
+ */
+async function useReferences(
+  input: Pick<DepositInput, "provider" | "wallet" | "network">,
+  scripts: VaultScripts,
+): Promise<VaultScripts> {
+  let refs = {};
+  for (const names of PUBLISH_BATCHES) {
+    const built = await publishScripts(input, scripts, names);
+    await submit(built, input.provider as YaciProvider);
+    refs = {
+      ...refs,
+      ...(await publishedReferences(input.provider, built.txHash, names)),
+    };
+  }
+  return withReferences(scripts, refs);
+}
 
 /** Place an order and fill it as the operator (the same wallet). */
 async function deposit(
@@ -182,8 +207,11 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       config.seed,
       config.juniorBonusBps,
     );
-    const scripts = vaultScripts(bundledBlueprint!, config, 0);
     const asDepositor = { provider, wallet: depositor.wallet, network };
+    const scripts = await useReferences(
+      asDepositor,
+      vaultScripts(bundledBlueprint!, config, 0),
+    );
     const asSponsor = { provider, wallet: sponsor.wallet, network };
 
     await submit((await registerVault(asDepositor, scripts))!, provider);
@@ -306,7 +334,6 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
     const seniors = await deposit(fillOpts, "junior", 10n * ADA);
     expect(seniors.paid.map((e) => e.shares)).toEqual([200n * ADA, 100n * ADA]);
     expect(seniors.paid.every((e) => e.tranche === "senior")).toBe(true);
-    console.log("FILL+2 PAYOUTS fee", String(seniors.built.fee));
     await submit(seniors.built, provider);
 
     await waitUntil(provider, payableFrom(config.params, j0));
@@ -380,8 +407,11 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       config.seed,
       config.juniorBonusBps,
     );
-    const scripts = vaultScripts(bundledBlueprint!, config, 0);
     const asDepositor = { provider, wallet: depositor.wallet, network };
+    const scripts = await useReferences(
+      asDepositor,
+      vaultScripts(bundledBlueprint!, config, 0),
+    );
     const asSponsor = { provider, wallet: sponsor.wallet, network };
     const opts = { ...asDepositor, scripts, params: config.params };
 

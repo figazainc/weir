@@ -249,7 +249,7 @@ describe("vault off-chain", () => {
     ).toBe(true);
   });
 
-  it.runIf(bundledBlueprint !== null)("wires the four scripts", () => {
+  it.runIf(bundledBlueprint !== null)("wires the seven scripts", () => {
     const seed = { txHash: "00".repeat(32), outputIndex: 0 };
     const config = {
       seed,
@@ -266,9 +266,12 @@ describe("vault off-chain", () => {
         scripts.statePolicy,
         scripts.stakeHash,
         scripts.yieldHash,
+        scripts.queueHash,
+        scripts.ordersHash,
+        scripts.lifecycleHash,
         scripts.vaultHash,
       ]).size,
-    ).toBe(4);
+    ).toBe(7);
     // A yield hash that does not match the derived script is refused.
     expect(() =>
       vaultScripts(bundledBlueprint!, { ...config, juniorBonusBps: 0n }, 0),

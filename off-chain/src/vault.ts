@@ -40,7 +40,6 @@ import {
   credentialToData,
   type ScriptAuthorizer,
   outputRefToData,
-  registerWithdrawalScript,
   slotStart,
 } from "@contracts-library/meshjs";
 
@@ -282,6 +281,22 @@ const VOID = mConStr0([]);
 // ## Scripts
 
 /** The three vault scripts, parameterised in wiring order. */
+/** The scripts a vault's transactions witness. */
+export type ScriptName =
+  | "state"
+  | "stake"
+  | "yield"
+  | "queue"
+  | "orders"
+  | "lifecycle"
+  | "vault";
+
+/** A script attached to a transaction, or held in a reference output. */
+type ScriptInput = Parameters<typeof spend.plutus>[0]["script"];
+
+/** Which logic script checks an action (on-chain `logic_for`). */
+export type LogicGroup = "queue" | "orders" | "lifecycle";
+
 export type VaultScripts = {
   /** `vault_state(seed)`: the state NFT policy. */
   state: PlutusScript;
@@ -292,9 +307,21 @@ export type VaultScripts = {
   /** `pro_rata_yield(state_policy, junior_bonus_bps)`. */
   yield: PlutusScript;
   yieldHash: string;
-  /** `vault(params, state_policy, stake_script)`. */
+  /** Logic scripts, each `(params, state_policy, stake_script)`. */
+  queue: PlutusScript;
+  queueHash: string;
+  orders: PlutusScript;
+  ordersHash: string;
+  lifecycle: PlutusScript;
+  lifecycleHash: string;
+  /** `vault(state_policy, stake_script, logic)`. */
   vault: PlutusScript;
   vaultHash: string;
+  /**
+   * What transaction parts use for each script: attached by default,
+   * or a reference UTxO (see `withReferences`).
+   */
+  sources: Record<ScriptName, ScriptInput>;
   /** Payment `vault`, stake `vault_stake`. */
   address: string;
 };
@@ -336,10 +363,21 @@ export function vaultScripts(
     throw new Error(
       `params.yieldScript must be ${yieldHash} (see yieldScriptHash)`,
     );
+  const logic = (title: string) => {
+    const script = applied(blueprint, title, [
+      vaultParamsData(config.params),
+      statePolicy,
+      stakeHash,
+    ]);
+    return [script, resolveScriptHash(script.code, script.version)] as const;
+  };
+  const [queue, queueHash] = logic("queue_logic.withdraw");
+  const [orders, ordersHash] = logic("order_logic.withdraw");
+  const [lifecycle, lifecycleHash] = logic("lifecycle_logic.withdraw");
   const vault = applied(blueprint, "vault.withdraw", [
-    vaultParamsData(config.params),
     statePolicy,
     stakeHash,
+    mConStr0([queueHash, ordersHash, lifecycleHash]),
   ]);
   const vaultHash = resolveScriptHash(vault.code, vault.version);
   const { address } = serializePlutusScript(vault, stakeHash, networkId, true);
@@ -350,9 +388,24 @@ export function vaultScripts(
     stakeHash,
     yield: yieldScript,
     yieldHash,
+    queue,
+    queueHash,
+    orders,
+    ordersHash,
+    lifecycle,
+    lifecycleHash,
     vault,
     vaultHash,
     address,
+    sources: {
+      state,
+      stake,
+      yield: yieldScript,
+      queue,
+      orders,
+      lifecycle,
+      vault,
+    },
   };
 }
 
@@ -441,13 +494,85 @@ function stateOutput(
   });
 }
 
-/** Run the `vault` withdraw handler with `action`. */
-const vaultLogic = (scripts: VaultScripts, action: Data) =>
+/**
+ * Run the `vault` withdraw handler with `action`, and `group`'s logic
+ * script with `LogicCall { vault, action }`, which `vault` requires.
+ */
+const vaultLogic = (
+  scripts: VaultScripts,
+  group: LogicGroup,
+  action: Data,
+): PartEntry[] => [
   withdrawal.plutus({
-    script: scripts.vault,
+    script: scripts.sources.vault,
     redeemer: { data: action },
     amount: 0n,
+  }),
+  withdrawal.plutus({
+    script: scripts.sources[group],
+    redeemer: { data: mConStr0([scripts.vaultHash, action]) },
+    amount: 0n,
+  }),
+];
+
+/** Scripts small enough to publish together; each logic script alone. */
+export const PUBLISH_BATCHES: ScriptName[][] = [
+  ["vault", "state", "stake", "yield"],
+  ["queue"],
+  ["orders"],
+  ["lifecycle"],
+];
+
+/**
+ * Build a transaction putting `names`' scripts in reference outputs at
+ * the payer's address, output `i` holding `names[i]`. Anyone can
+ * publish the same scripts again, so no party controls their
+ * availability.
+ */
+export async function publishScripts(
+  input: SettingsInput,
+  scripts: VaultScripts,
+  names: ScriptName[],
+): Promise<BuiltTx> {
+  const address = await input.wallet.getChangeAddress();
+  const builder = new TxBuilder({
+    network: input.network,
+    provider: input.provider,
   });
+  return builder.build(
+    names.map((name) =>
+      output({ label: name, address, value: {}, scriptRef: scripts[name] }),
+    ),
+    { payer: input.wallet },
+  );
+}
+
+/** The reference UTxOs a `publishScripts(names)` transaction made. */
+export async function publishedReferences(
+  fetcher: IFetcher,
+  txHash: string,
+  names: ScriptName[],
+): Promise<Partial<Record<ScriptName, UTxO>>> {
+  const utxos = await fetcher.fetchUTxOs(txHash);
+  const refs: Partial<Record<ScriptName, UTxO>> = {};
+  names.forEach((name, i) => {
+    const utxo = utxos.find((u) => u.input.outputIndex === i);
+    if (utxo === undefined) throw new Error(`Reference output ${i} not found`);
+    refs[name] = utxo;
+  });
+  return refs;
+}
+
+/** `scripts` with the given scripts used from reference UTxOs. */
+export function withReferences(
+  scripts: VaultScripts,
+  refs: Partial<Record<ScriptName, UTxO>>,
+): VaultScripts {
+  const sources = { ...scripts.sources };
+  for (const [name, utxo] of Object.entries(refs) as [ScriptName, UTxO][])
+    sources[name] = { reference: utxo };
+  return { ...scripts, sources };
+}
 
 /**
  * Register the `vault` and yield-script withdraw-0 credentials. Must
@@ -462,18 +587,26 @@ export async function registerVault(
 ): Promise<BuiltTx | null> {
   // Registration needs no witness, so someone may have done it already.
   // Indexers do not report it reliably; the ledger's rejection does.
-  const missing = [scripts.vault, scripts.yield].filter(
-    (script) =>
-      !registered.includes(resolveScriptHash(script.code, script.version)),
-  );
+  const missing = [
+    scripts.vaultHash,
+    scripts.yieldHash,
+    scripts.queueHash,
+    scripts.ordersHash,
+    scripts.lifecycleHash,
+  ].filter((hash) => !registered.includes(hash));
   if (missing.length === 0) return null;
   const builder = new TxBuilder({
     network: input.network,
     provider: input.provider,
   });
-  return builder.build(missing.map(registerWithdrawalScript), {
-    payer: input.wallet,
-  });
+  // Legacy registration needs no witness, so no script is attached and
+  // the transaction stays small.
+  return builder.build(
+    missing.map((value) =>
+      certificate.legacyStakeRegistration({ stake: { type: "SCRIPT", value } }),
+    ),
+    { payer: input.wallet },
+  );
 }
 
 /**
@@ -564,12 +697,12 @@ export async function createVault(
   const parts: PartEntry[] = [
     spend.pubKey({ utxo: toMeshUtxo(seed) }),
     mint.plutus({
-      script: scripts.state,
+      script: scripts.sources.state,
       redeemer: { data: VOID },
       assets: { [STATE_TOKEN]: 1n },
     }),
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: {
         [GENESIS_TOKEN]: 1n,
@@ -577,7 +710,7 @@ export async function createVault(
         [queueRootName("junior")]: 1n,
       },
     }),
-    vaultLogic(scripts, createAction()),
+    ...vaultLogic(scripts, "lifecycle", createAction()),
     // Staked from the start, voting Always Abstain; `vault_stake` checks
     // the pool. The deposit is recorded in the state.
     preRegistered
@@ -585,14 +718,14 @@ export async function createVault(
           stake: { type: "SCRIPT", value: scripts.stakeHash },
           pool: config.stakePool,
           drep: "alwaysAbstain",
-          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+          witness: { plutus: scripts.sources.stake, redeemer: { data: VOID } },
         })
       : certificate.stakeVoteRegistrationAndDelegation({
           stake: { type: "SCRIPT", value: scripts.stakeHash },
           pool: config.stakePool,
           drep: "alwaysAbstain",
           deposit: stakeDeposit,
-          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+          witness: { plutus: scripts.sources.stake, redeemer: { data: VOID } },
         }),
     settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
     // Positional: state, senior root, junior root, genesis.
@@ -717,11 +850,11 @@ export async function placeOrder(
   const order = draft(minUtxo);
   const parts: PartEntry[] = [
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: { [ORDER_TOKEN]: 1n },
     }),
-    vaultLogic(scripts, placeOrderAction()),
+    ...vaultLogic(scripts, "orders", placeOrderAction()),
     orderOutput(scripts, params, order, amount),
   ];
   const builder = new TxBuilder({
@@ -915,7 +1048,7 @@ export async function fillOrders(
     return make(need > o.minUtxo ? need : o.minUtxo);
   };
   const spendVault = (utxo: UTxO) =>
-    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+    spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
   const root =
     nodes.length > 0
       ? await continuedOutput(
@@ -932,11 +1065,11 @@ export async function fillOrders(
       ? [spendVault(queue.root.utxo), ...nodes.map((n) => spendVault(n.utxo))]
       : []),
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: mints,
     }),
-    vaultLogic(scripts, fillAction()),
+    ...vaultLogic(scripts, "orders", fillAction()),
     // Positional: state, root, payouts, then share outputs in input order.
     stateOutput(scripts, params, final),
     ...(root !== undefined ? [root.part] : []),
@@ -986,15 +1119,15 @@ export async function cancelOrder(
   const parts: PartEntry[] = [
     spend.plutus({
       utxo: item.utxo,
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
     }),
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: { [ORDER_TOKEN]: -1n },
     }),
-    vaultLogic(scripts, cancelAction()),
+    ...vaultLogic(scripts, "orders", cancelAction()),
     output({ address: item.order.owner, value: refund }),
     ...(expired
       ? [
@@ -1213,11 +1346,11 @@ export async function requestWithdrawal(
   const parts: PartEntry[] = [
     spend.pubKey({ utxo: toMeshUtxo(seed) }),
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: { [queueNodeName(key)]: 1n },
     }),
-    vaultLogic(scripts, requestAction(tranche, seedRef)),
+    ...vaultLogic(scripts, "queue", requestAction(tranche, seedRef)),
     queueOutput(scripts, { kind: "node", key, entry, next: QUEUE_UNLINKED }),
     validity({ from, until }),
   ];
@@ -1271,7 +1404,7 @@ export async function admitNodes(
   const links = [...run.slice(1).map(nodePosition), oldLink];
 
   const spendVault = (utxo: UTxO) =>
-    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+    spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
   const continued = [
     await continuedOutput(
       input.provider,
@@ -1293,7 +1426,7 @@ export async function admitNodes(
   const parts: PartEntry[] = [
     spendVault(anchor.utxo),
     ...run.map((n) => spendVault(n.utxo)),
-    vaultLogic(scripts, admitAction(tranche)),
+    ...vaultLogic(scripts, "queue", admitAction(tranche)),
     // Positional: the anchor, then the run in position order.
     ...continued.map((c) => c.part),
   ];
@@ -1399,7 +1532,7 @@ export async function settleQueue(
     });
 
   const spendVault = (utxo: UTxO) =>
-    spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+    spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
   const root = await continuedOutput(
     input.provider,
     scripts,
@@ -1413,11 +1546,11 @@ export async function settleQueue(
     // Juniors are paid only while the senior queue is empty.
     tranche === "junior" && referenceInput({ utxo: seniors.root.utxo }),
     mint.plutus({
-      script: scripts.vault,
+      script: scripts.sources.vault,
       redeemer: { data: VOID },
       assets: burn,
     }),
-    vaultLogic(scripts, settleAction(tranche)),
+    ...vaultLogic(scripts, "queue", settleAction(tranche)),
     // Positional: state, root, then one payout per node in list order.
     stateOutput(scripts, params, next),
     root.part,
@@ -1455,7 +1588,7 @@ async function lifecycleStart(input: LifecycleInput) {
 }
 
 const spendVaultUtxo = (scripts: VaultScripts, utxo: UTxO) =>
-  spend.plutus({ utxo, script: scripts.vault, redeemer: { data: VOID } });
+  spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
 
 /**
  * Build WindDown: latch `wound_down`. After `maturity` nothing else is
@@ -1478,7 +1611,7 @@ export async function windDownVault(
   return builder.build(
     [
       spendVaultUtxo(scripts, current.utxo),
-      vaultLogic(scripts, windDownAction()),
+      ...vaultLogic(scripts, "lifecycle", windDownAction()),
       stateOutput(scripts, params, { ...current.state, woundDown: true }),
       settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
       validity({ from, until: from + LIFECYCLE_TTL_MS }),
@@ -1508,11 +1641,11 @@ export async function releaseSponsorLock(
     [
       spendVaultUtxo(scripts, current.utxo),
       mint.plutus({
-        script: scripts.vault,
+        script: scripts.sources.vault,
         redeemer: { data: VOID },
         assets: { [SHARE_TOKEN.junior]: old.sponsorLocked },
       }),
-      vaultLogic(scripts, releaseAction()),
+      ...vaultLogic(scripts, "lifecycle", releaseAction()),
       // Positional: state, then the sponsor's shares.
       stateOutput(scripts, params, { ...old, sponsorLocked: 0n }),
       paid(lovelace),
@@ -1558,12 +1691,12 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
     [
       ...utxos.map((u) => spendVaultUtxo(scripts, u)),
       mint.plutus({
-        script: scripts.state,
+        script: scripts.sources.state,
         redeemer: { data: VOID },
         assets: { [STATE_TOKEN]: -1n },
       }),
       mint.plutus({
-        script: scripts.vault,
+        script: scripts.sources.vault,
         redeemer: { data: VOID },
         assets: {
           [GENESIS_TOKEN]: -1n,
@@ -1571,11 +1704,11 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
           [queueRootName("junior")]: -1n,
         },
       }),
-      vaultLogic(scripts, closeAction()),
+      ...vaultLogic(scripts, "lifecycle", closeAction()),
       // The last rewards and the stake deposit go to the sponsor.
       // Always present, so `vault_stake` runs even with no rewards left.
       withdrawal.plutus({
-        script: scripts.stake,
+        script: scripts.sources.stake,
         redeemer: { data: VOID },
         amount: rewards,
       }),
@@ -1584,7 +1717,7 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
         certificate.stakeDeregistration({
           stake: { type: "SCRIPT", value: scripts.stakeHash },
           refund: s.stakeDeposit,
-          witness: { plutus: scripts.stake, redeemer: { data: VOID } },
+          witness: { plutus: scripts.sources.stake, redeemer: { data: VOID } },
         }),
       output({
         address: s.sponsor,
@@ -1690,14 +1823,14 @@ export async function harvestVault(
   const built = await builder.build(
     [
       spendVaultUtxo(scripts, current.utxo),
-      vaultLogic(scripts, harvestAction()),
+      ...vaultLogic(scripts, "lifecycle", harvestAction()),
       withdrawal.plutus({
-        script: scripts.stake,
+        script: scripts.sources.stake,
         redeemer: { data: VOID },
         amount: rewards,
       }),
       withdrawal.plutus({
-        script: scripts.yield,
+        script: scripts.sources.yield,
         redeemer: { data: VOID },
         amount: 0n,
       }),

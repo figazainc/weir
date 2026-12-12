@@ -3,24 +3,25 @@
 //// See `spec/vault.md`, *Validators*.
 ////
 //// - spend and mint only require the withdraw handler to run;
-//// - withdraw (`vault_logic`) checks every transition, once per
-////   transaction (contracts-library `withdraw_zero`,
-////   aiken-design-patterns *Stake Validator*);
+//// - withdraw checks the guards every action shares and that the
+////   action's logic script (`validators/logic.ak`) runs with this
+////   vault's hash, once per transaction (contracts-library
+////   `withdraw_zero`, aiken-design-patterns *Stake Validator*);
 //// - publish only accepts registering the withdraw-0 credential.
 
 use aiken/crypto.{ScriptHash}
-use cardano/address.{Credential, Script, VerificationKey}
+use cardano/address.{Credential, Script}
 use cardano/assets.{PolicyId}
 use cardano/certificate.{Certificate}
 use cardano/transaction.{OutputReference, Transaction}
 use contracts_library/withdraw_zero
-use weir/types.{VaultAction, VaultParams}
-use weir/vault_logic.{Wiring, logic_runs}
+use weir/types.{VaultAction}
+use weir/vault_logic.{LogicScripts, Wiring, logic_runs}
 
 validator vault(
-  params: VaultParams,
   state_policy: PolicyId,
   stake_script: ScriptHash,
+  logic: LogicScripts,
 ) {
   spend(
     _datum: Option<Data>,
@@ -39,9 +40,9 @@ validator vault(
 
   withdraw(action: VaultAction, account: Credential, tx: Transaction) {
     expect Script(own) = account
-    vault_logic.validate(
-      params,
+    vault_logic.delegates(
       Wiring { own, state_policy, stake_script },
+      logic,
       action,
       tx,
     )
@@ -60,23 +61,8 @@ validator vault(
 
 const test_own = #"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-fn test_params() -> VaultParams {
-  VaultParams {
-    asset: types.lovelace,
-    min_junior_bps: 2_000,
-    min_reserve_bps: 3_000,
-    yield_script: #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-    adapters: [],
-    settings: None,
-    maturity: 1_800_000_000_000,
-    junior_notice: 0,
-    max_validity_width: 600_000,
-    admit_delay: 300_000,
-    operator: VerificationKey(
-      #"44444444444444444444444444444444444444444444444444444444",
-    ),
-    fill_batch: 3,
-  }
+fn test_logic() -> LogicScripts {
+  LogicScripts { queue: #"e1", orders: #"e2", lifecycle: #"e3" }
 }
 
 fn spend_tx(withdrawals: Pairs<Credential, Int>) -> Transaction {
@@ -105,9 +91,9 @@ const test_ref =
 
 test spend_requires_logic() {
   vault.spend(
-    test_params(),
     #"bb",
     #"cc",
+    test_logic(),
     None,
     Void,
     test_ref,
@@ -116,14 +102,14 @@ test spend_requires_logic() {
 }
 
 test spend_rejects_without_logic() fail {
-  vault.spend(test_params(), #"bb", #"cc", None, Void, test_ref, spend_tx([]))
+  vault.spend(#"bb", #"cc", test_logic(), None, Void, test_ref, spend_tx([]))
 }
 
 test spend_rejects_other_logic() fail {
   vault.spend(
-    test_params(),
     #"bb",
     #"cc",
+    test_logic(),
     None,
     Void,
     test_ref,
@@ -132,7 +118,7 @@ test spend_rejects_other_logic() fail {
 }
 
 test mint_rejects_without_logic() fail {
-  vault.mint(test_params(), #"bb", #"cc", Void, test_own, spend_tx([]))
+  vault.mint(#"bb", #"cc", test_logic(), Void, test_own, spend_tx([]))
 }
 
 test publish_accepts_only_registration() {
@@ -146,20 +132,86 @@ test publish_accepts_only_registration() {
   }
   and {
     vault.publish(
-      test_params(),
       #"bb",
       #"cc",
+      test_logic(),
       Void,
       register,
       transaction.placeholder,
     ),
     !vault.publish(
-      test_params(),
       #"bb",
       #"cc",
+      test_logic(),
       Void,
       deregister,
       transaction.placeholder,
     ),
   }
+}
+
+fn withdraw_tx(call: Data) -> Transaction {
+  Transaction {
+    ..transaction.placeholder,
+    withdrawals: [Pair(Script(test_own), 0), Pair(Script(#"e1"), 0)],
+    redeemers: [Pair(transaction.Withdraw(Script(#"e1")), call)],
+  }
+}
+
+fn admit_call(vault_hash: ByteArray) -> Data {
+  let call: Data = types.LogicCall {
+    vault: vault_hash,
+    action: types.Admit(types.Senior),
+  }
+  call
+}
+
+/// Admit's logic is the queue script (`e1`); the lifecycle script
+/// (`e3`) running instead does not count.
+test withdraw_rejects_another_group_logic() fail {
+  vault.withdraw(
+    #"bb",
+    #"cc",
+    LogicScripts { queue: #"e3", orders: #"e2", lifecycle: #"e1" },
+    types.Admit(types.Senior),
+    Script(test_own),
+    withdraw_tx(admit_call(test_own)),
+  )
+}
+
+test withdraw_requires_the_action_logic() {
+  vault.withdraw(
+    #"bb",
+    #"cc",
+    test_logic(),
+    types.Admit(types.Senior),
+    Script(test_own),
+    withdraw_tx(admit_call(test_own)),
+  )
+}
+
+test withdraw_rejects_logic_for_another_vault() fail {
+  vault.withdraw(
+    #"bb",
+    #"cc",
+    test_logic(),
+    types.Admit(types.Senior),
+    Script(test_own),
+    withdraw_tx(admit_call(#"ab")),
+  )
+}
+
+test withdraw_rejects_logic_for_another_action() fail {
+  let call: Data = types.LogicCall {
+    vault: test_own,
+    action: types.Admit(types.Junior),
+  }
+  vault.withdraw(
+    #"bb",
+    #"cc",
+    test_logic(),
+    types.Admit(types.Senior),
+    Script(test_own),
+    withdraw_tx(call),
+  )
 }

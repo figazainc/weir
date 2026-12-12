@@ -397,18 +397,41 @@ transaction, which rules out batch settlement.
 
 ## Validators
 
-All transaction rules live in one withdraw-0 handler, `vault_logic`.
-It is the withdraw handler of the `vault` script, which also holds
-the spend address and the share/queue-token policy, so all four share
-one hash. The spend and mint handlers only require that the withdraw
-handler runs (contracts-library `withdraw_zero`, aiken-design-patterns
-*Stake Validator*).
+The `vault` script holds the spend address and the share, queue and
+order token policy, so they share one hash. Its spend and mint
+handlers only require that its withdraw handler runs
+(contracts-library `withdraw_zero`, aiken-design-patterns *Stake
+Validator*). The withdraw handler checks the guards every action
+shares, and that the action's **logic script** runs with redeemer
+`LogicCall { vault: own hash, action }`:
+
+| Logic script      | Actions                                   |
+|-------------------|-------------------------------------------|
+| `queue_logic`     | Request, Admit, Settle                    |
+| `order_logic`     | PlaceOrder, Fill, Cancel                  |
+| `lifecycle_logic` | Create, WindDown, Release, Close, Harvest |
+
+The rules are split across three withdraw-0 scripts because one
+script holding them all exceeds the ledger's maximum transaction size
+(16,384 bytes), so it could not be published or attached. Binding the
+logic redeemer to `vault`'s own hash and the action stops a logic run
+for another vault, or another action, from counting. A logic run on
+its own authorises nothing. Each logic script accepts only its own
+actions.
+
+The shared guards: only Create mints the state NFT and only Close
+burns it; only Harvest and Close may withdraw `vault_stake`.
+
+Scripts are used from reference UTxOs, so transactions carry no
+script inline. Anyone can publish the same scripts again, so no party
+controls their availability.
 
 | Script / handler     | Kind       | Rule                                     |
 |----------------------|------------|------------------------------------------|
 | `vault` spend        | spend      | Own withdraw handler runs.               |
 | `vault` mint         | mint       | Own withdraw handler runs.               |
-| `vault` withdraw     | withdraw-0 | `vault_logic`: all transitions below.    |
+| `vault` withdraw     | withdraw-0 | Guards; the action's logic script runs.  |
+| logic scripts        | withdraw-0 | The transitions below, by group.         |
 | `vault` publish      | publish    | `withdraw_zero.accept_registration`.     |
 | `vault_state`        | mint       | One-shot state NFT. See below.           |
 | `vault_stake`        | stake      | Vault address stake credential. See *Staking*. |
@@ -416,14 +439,15 @@ handler runs (contracts-library `withdraw_zero`, aiken-design-patterns
 | adapters             | withdraw-0 | Read state, value positions in `asset`.  |
 | Settings             | library    | Precompiled in `@contracts-library/meshjs`. |
 
-`vault_logic` requires an exact set of `vault` inputs, `vault`
-outputs and `vault`-policy mints for each transition, so nothing
-rides along unchecked.
+Each transition requires an exact set of `vault` inputs, `vault`
+outputs and `vault`-policy mints, so nothing rides along unchecked.
 
 Each withdraw-0 script's `publish` handler is
 `withdraw_zero.accept_registration`, except `vault_stake` (see
 *Staking*). Deregistration is refused, so their registration
 deposits are never refunded. `vault_stake`'s is refunded at Close.
+Off-chain code registers them with the legacy certificate, which
+needs no witness, so registration carries no script.
 
 Script hashes are fixed parameters, never taken from a datum or
 redeemer.
@@ -446,9 +470,13 @@ depends on its own:
 2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
    through the state NFT (see *Staking*).
 3. `pro_rata_yield(state_policy, junior_bonus_bps)`. Its hash is
-   `vault`'s `yield_script` parameter.
-4. `vault(params, state_policy, stake_script)`. Create checks that
-   the state output is at exactly (`vault`, `vault_stake`).
+   the `yield_script` parameter.
+4. `queue_logic`, `order_logic`, `lifecycle_logic`, each
+   `(params, state_policy, stake_script)`. They learn `vault`'s hash
+   from their redeemer, which `vault` checks.
+5. `vault(state_policy, stake_script, logic)`, where `logic` holds
+   the three logic hashes. Create checks that the state output is at
+   exactly (`vault`, `vault_stake`).
 
 The `vault` script cannot be the vault address's reward account: a
 non-empty reward account must be withdrawn in full
@@ -456,9 +484,11 @@ non-empty reward account must be withdrawn in full
 withdraw-0 would fail once rewards accrue. Hence the separate
 `vault_stake`.
 
-Scripts `vault` names by hash (yield script, adapters) are applied
-before it and find the vault through the state NFT (`state_policy`).
-They cannot take `vault`'s hash as a parameter.
+Scripts `vault` names by hash (logic scripts, yield script,
+adapters) are applied before it, so they cannot take `vault`'s hash
+as a parameter. The yield script and adapters find the vault through
+the state NFT (`state_policy`); the logic scripts through their
+bound redeemer.
 
 ### Staking
 
@@ -479,7 +509,7 @@ the reserve and queue-entry UTxOs are staked. Its handlers:
 
   It refuses every other certificate.
 - **`withdraw`** requires the state NFT to be spent in the same
-  transaction, and so `vault_logic` to run.
+  transaction, and so the vault logic to run.
 
 Create registers `vault_stake` and delegates it to the pool and
 Always Abstain in one certificate, and records its deposit in
@@ -528,7 +558,7 @@ redeemer reports the vault's position value in `asset`. It must:
 - derive the value only from that authenticated state, never from
   the redeemer alone.
 
-`vault_logic` trusts a reported value only if:
+The vault logic trusts a reported value only if:
 - the adapter's hash is in the transaction's withdrawals; and
 - the adapter is in the `adapters` parameter and, with a Settings
   instance, in Settings `adapters` too; recalls skip the Settings
@@ -556,7 +586,7 @@ The first real protocol is an open question.
 
 ## Transactions
 
-All of them are checked by `vault_logic`, and all continue the state
+All of them are checked by the vault logic, and all continue the state
 UTxO to the exact `vault` address with the state NFT.
 
 ### Create
@@ -834,7 +864,7 @@ shares weighs 0; if both weights are 0, share counts are used.
 - junior gets the rest, so rounding goes to junior and the split
   always adds up to `y`.
 
-`vault_logic` checks only what every split must respect (see
+The vault logic checks only what every split must respect (see
 *Harvest*), so a different split is a different script and a new
 vault instance, never an upgrade.
 

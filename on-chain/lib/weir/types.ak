@@ -328,6 +328,13 @@ pub type VaultAction {
   Cancel
 }
 
+/// Redeemer of a logic script. `vault` checks it carries its own hash
+/// and the action it was given.
+pub type LogicCall {
+  vault: ScriptHash,
+  action: VaultAction,
+}
+
 /// Datum of a deposit order UTxO at the vault address. The amount is
 /// the order's value of the vault asset, less `min_utxo` in an ADA
 /// vault.
