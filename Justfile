@@ -19,6 +19,12 @@ test-on-chain:
     @echo '{{BOLD + CYAN}}▶ on-chain · testing · Aiken{{NORMAL}}'
     @just -f on-chain/Justfile test
 
+# Dev run: fewer property-test cases, plus off-chain unit tests.
+test-fast:
+    @echo '{{BOLD + CYAN}}▶ on-chain · fast test · Aiken{{NORMAL}}'
+    @just -f on-chain/Justfile test-fast
+    @just -f off-chain/Justfile test
+
 # --- Off-chain (MeshJS) ---
 build-off-chain:
     @echo '{{BOLD + CYAN}}▶ off-chain · building · MeshJS{{NORMAL}}'

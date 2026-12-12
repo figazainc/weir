@@ -31,7 +31,6 @@ import {
   decodeSettings,
   findSettingsUtxo,
   fundSettingsOutput,
-  PROPOSE_TTL_MS,
   storedSettingsData,
   type VaultSettings,
 } from "./settings.js";
@@ -179,7 +178,7 @@ async function submit(built: BuiltTx, provider: YaciProvider): Promise<void> {
       const propose = async () => {
         const { utxo, datum } = await read();
         const validFrom = await chainTime(provider);
-        const timing = { validFrom, applyDelay: 0, ttlMs: PROPOSE_TTL_MS };
+        const timing = { validFrom, applyDelay: 0, ttlMs: 20_000 };
         const built = await builder.build(
           await fundSettingsOutput(
             [

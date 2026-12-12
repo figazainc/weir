@@ -74,7 +74,8 @@ const initial: VaultSettings = {
     expect(await settings.read()).toEqual({ current: initial, pending: null });
 
     const paused = { ...initial, depositsPaused: true };
-    const proposal = await settings.propose(paused);
+    // A short window: the earliest apply is its end.
+    const proposal = await settings.propose(paused, undefined, 20_000);
     await waitForTx(provider, await signAndSubmit(proposal.built));
     expect((await settings.read()).pending?.next).toEqual(paused);
 

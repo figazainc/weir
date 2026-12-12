@@ -921,6 +921,8 @@ export async function fillOrders(
     orders?: OrderItem[];
     authorizer?: ScriptAuthorizer;
     now?: number;
+    /** Validity window length (ms); defaults to the builder's TTL. */
+    ttlMs?: number;
   },
 ): Promise<{
   built: BuiltTx;
@@ -939,7 +941,10 @@ export async function fillOrders(
     builder,
     input.now ?? (await chainTime(input.provider)),
   );
-  const width = Math.min(FILL_TTL_MS, Number(params.maxValidityWidth));
+  const width = Math.min(
+    input.ttlMs ?? FILL_TTL_MS,
+    Number(params.maxValidityWidth),
+  );
   const until = Math.min(from + width, Number(params.maturity) - 1);
   const orders = sortByInput(
     (
@@ -1098,6 +1103,8 @@ export async function cancelOrder(
     item: OrderItem;
     authorizer?: ScriptAuthorizer;
     now?: number;
+    /** Validity window length (ms); defaults to the builder's TTL. */
+    ttlMs?: number;
   },
 ): Promise<BuiltTx> {
   const { scripts, item } = input;
@@ -1133,7 +1140,7 @@ export async function cancelOrder(
       ? [
           validity({
             from: Math.max(slotStart(builder, now), Number(item.order.expiresAt)),
-            until: now + FILL_TTL_MS,
+            until: now + (input.ttlMs ?? FILL_TTL_MS),
           }),
         ]
       : authorizationParts(credential, input.authorizer)),
@@ -1310,6 +1317,8 @@ export async function requestWithdrawal(
     owner: string;
     seed: UTxO;
     now?: number;
+    /** Validity window length (ms); defaults to the builder's TTL. */
+    ttlMs?: number;
   },
 ): Promise<{ built: BuiltTx; entry: QueueEntry; key: string }> {
   const { scripts, params, tranche, seed } = input;
@@ -1325,7 +1334,10 @@ export async function requestWithdrawal(
   });
   const now = input.now ?? (await chainTime(input.provider));
   const from = slotStart(builder, now);
-  const width = Math.min(REQUEST_TTL_MS, Number(params.maxValidityWidth));
+  const width = Math.min(
+    input.ttlMs ?? REQUEST_TTL_MS,
+    Number(params.maxValidityWidth),
+  );
   const until = slotStart(builder, from + width);
   const draft: QueueEntry = {
     owner: input.owner,
@@ -1461,6 +1473,8 @@ export async function settleQueue(
     params: VaultParams;
     limit?: number;
     now?: number;
+    /** Validity window length (ms); defaults to the builder's TTL. */
+    ttlMs?: number;
   },
 ): Promise<{ built: BuiltTx; paid: QueueEntry[]; amounts: bigint[] }> {
   const { scripts, params } = input;
@@ -1555,7 +1569,7 @@ export async function settleQueue(
     stateOutput(scripts, params, next),
     root.part,
     ...paid.map((e, i) => payout(e, amounts[i]!)),
-    validity({ from, until: from + SETTLE_TTL_MS }),
+    validity({ from, until: from + (input.ttlMs ?? SETTLE_TTL_MS) }),
   ];
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, paid, amounts };
@@ -1570,6 +1584,8 @@ type LifecycleInput = SettingsInput & {
   scripts: VaultScripts;
   params: VaultParams;
   now?: number;
+  /** Validity window length (ms); defaults to `LIFECYCLE_TTL_MS`. */
+  ttlMs?: number;
 };
 
 async function lifecycleStart(input: LifecycleInput) {
@@ -1614,7 +1630,7 @@ export async function windDownVault(
       ...vaultLogic(scripts, "lifecycle", windDownAction()),
       stateOutput(scripts, params, { ...current.state, woundDown: true }),
       settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
-      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+      validity({ from, until: from + (input.ttlMs ?? LIFECYCLE_TTL_MS) }),
     ],
     { payer: input.wallet },
   );
@@ -1649,7 +1665,7 @@ export async function releaseSponsorLock(
       // Positional: state, then the sponsor's shares.
       stateOutput(scripts, params, { ...old, sponsorLocked: 0n }),
       paid(lovelace),
-      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+      validity({ from, until: from + (input.ttlMs ?? LIFECYCLE_TTL_MS) }),
     ],
     { payer: input.wallet },
   );
@@ -1724,7 +1740,7 @@ export async function closeVault(input: LifecycleInput): Promise<BuiltTx> {
         value: { lovelace: lovelace + rewards + s.stakeDeposit },
         datum: { type: "inline", data: scripts.statePolicy },
       }),
-      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+      validity({ from, until: from + (input.ttlMs ?? LIFECYCLE_TTL_MS) }),
     ],
     { payer: input.wallet },
   );
@@ -1835,7 +1851,7 @@ export async function harvestVault(
         amount: 0n,
       }),
       stateOutput(scripts, params, next),
-      validity({ from, until: from + LIFECYCLE_TTL_MS }),
+      validity({ from, until: from + (input.ttlMs ?? LIFECYCLE_TTL_MS) }),
     ],
     { payer: input.wallet },
   );

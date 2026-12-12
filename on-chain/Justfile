@@ -15,6 +15,11 @@ build:
 test:
     @aiken check
 
+# Dev run: 10 cases per property test instead of 100. `test` (and CI)
+# keep the full count.
+test-fast:
+    @aiken check --max-success 10
+
 clean:
     @rm -rf build/
     @rm -f plutus.json

@@ -72,6 +72,12 @@ const canRun = indexerUrl !== "" && bundledBlueprint !== null;
 
 const ADA = 1_000_000n;
 
+/**
+ * Validity window for devnet transactions. Requests and proposals
+ * record its end as their time, so tests wait about this long.
+ */
+const TTL_MS = 20_000;
+
 async function submit(built: BuiltTx, provider: YaciProvider): Promise<void> {
   await built.sign();
   try {
@@ -207,12 +213,12 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       config.seed,
       config.juniorBonusBps,
     );
-    const asDepositor = { provider, wallet: depositor.wallet, network };
+    const asDepositor = { provider, wallet: depositor.wallet, network, ttlMs: TTL_MS };
     const scripts = await useReferences(
       asDepositor,
       vaultScripts(bundledBlueprint!, config, 0),
     );
-    const asSponsor = { provider, wallet: sponsor.wallet, network };
+    const asSponsor = { provider, wallet: sponsor.wallet, network, ttlMs: TTL_MS };
 
     await submit((await registerVault(asDepositor, scripts))!, provider);
 
@@ -382,7 +388,7 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
         u.output.amount.find((a) => a.unit === "lovelace")?.quantity ===
         "500000000",
     )!;
-    const maturity = (await chainTime(provider)) + 120_000;
+    const maturity = (await chainTime(provider)) + 60_000;
     const config: VaultConfig = {
       seed: { txHash: seed.input.txHash, outputIndex: seed.input.outputIndex },
       params: {
@@ -407,12 +413,12 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       config.seed,
       config.juniorBonusBps,
     );
-    const asDepositor = { provider, wallet: depositor.wallet, network };
+    const asDepositor = { provider, wallet: depositor.wallet, network, ttlMs: TTL_MS };
     const scripts = await useReferences(
       asDepositor,
       vaultScripts(bundledBlueprint!, config, 0),
     );
-    const asSponsor = { provider, wallet: sponsor.wallet, network };
+    const asSponsor = { provider, wallet: sponsor.wallet, network, ttlMs: TTL_MS };
     const opts = { ...asDepositor, scripts, params: config.params };
 
     // A third party registers `vault_stake` and `vault` first. That needs
@@ -472,6 +478,7 @@ async function fundedWallet(provider: YaciProvider, ada: string[]) {
       const { built, entry } = await requestWithdrawal({
         provider,
         wallet: who.wallet,
+        ttlMs: TTL_MS,
         network,
         scripts,
         params: config.params,
