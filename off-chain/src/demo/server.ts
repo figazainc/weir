@@ -336,6 +336,30 @@ function bankWallet(snapshot: WalletSnapshot | undefined) {
   };
 }
 
+/**
+ * The bank wallet minus coins the chain shows as spent. A browser wallet
+ * can lag the chain and keep listing coins an earlier transaction used;
+ * a build that selects them is refused ("All inputs are spent"). A coin
+ * whose transaction the indexer doesn't know yet is kept: it is too new.
+ */
+async function liveBankWallet(snapshot: WalletSnapshot | undefined) {
+  const bank = bankWallet(snapshot);
+  const addresses = [...new Set(bank.utxos.map((u) => u.output.address))];
+  const onChain = new Set(
+    (await Promise.all(addresses.map((a) => provider.fetchAddressUTxOs(a))))
+      .flat()
+      .map((u) => `${u.input.txHash}#${u.input.outputIndex}`),
+  );
+  const live: UTxO[] = [];
+  for (const u of bank.utxos) {
+    if (onChain.has(`${u.input.txHash}#${u.input.outputIndex}`)) live.push(u);
+    else if ((await provider.fetchUTxOs(u.input.txHash).catch(() => [])).length === 0) live.push(u);
+  }
+  if (live.length === 0 && bank.utxos.length > 0)
+    throw new HttpError(409, "Your wallet hasn't caught up with the chain yet: every coin it lists is already spent. Wait a minute (or reopen the wallet) and try again.");
+  return { ...bank, utxos: live, wallet: { ...bank.wallet, getUtxos: async () => live } };
+}
+
 const lovelaceIn = (u: UTxO) =>
   BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
 
@@ -685,7 +709,7 @@ async function status() {
 
 /** The bank wallet as the dashboard shows it: address, ADA and vault units. */
 async function walletInfo(snapshot: WalletSnapshot | undefined) {
-  const bank = bankWallet(snapshot);
+  const bank = await liveBankWallet(snapshot);
   const total = (unit: string) =>
     bank.utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
   let units: Record<Tranche, bigint> | null = null;
@@ -726,7 +750,7 @@ const bps = (v: unknown, fallback: number) => {
 async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
   if (store.vault !== undefined && store.vault.phase !== "failed")
     throw new HttpError(409, "A vault already exists. Reset the demo to create another.");
-  const bank = bankWallet(body.wallet);
+  const bank = await liveBankWallet(body.wallet);
   const form = body.form ?? {};
   const sponsorLock = BigInt(Math.round(Number(form.sponsorLockAda ?? 100))) * ADA;
   if (sponsorLock < 0n) throw new HttpError(400, "The sponsor lock can't be negative.");
@@ -873,7 +897,7 @@ function addClient(body: { name?: unknown; tranche?: unknown }): Client {
 }
 
 async function buildForBank(body: BankBody) {
-  const bank = bankWallet(body.wallet);
+  const bank = await liveBankWallet(body.wallet);
   const input = { ...base, wallet: bank.wallet };
   switch (body.kind) {
     case "create": {
