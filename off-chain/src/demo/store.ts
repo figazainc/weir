@@ -63,6 +63,8 @@ export type DemoVault = {
 export type DemoStore = {
   vault?: DemoVault;
   log: LogEntry[];
+  /** The dashboard shows only log entries from here on: the current fund's. */
+  logSince?: number;
 };
 
 // JSON with bigints: written as {"$n": "123"}.

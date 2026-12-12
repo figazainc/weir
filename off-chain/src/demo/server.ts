@@ -119,6 +119,10 @@ const adapter = fakeAdapter(provider, fake);
 
 const store: DemoStore = loadStore(STORE_PATH);
 if (store.vault !== undefined) store.vault.clients ??= [];
+// Stores from before logSince: start the log at the current fund's first publish step.
+if (store.logSince === undefined && store.vault !== undefined) {
+  store.logSince = store.log.find((e) => e.action === "Publish contracts" && e.detail?.startsWith("1/"))?.at;
+}
 const persist = () => saveStore(STORE_PATH, store);
 
 const base = { provider, network };
@@ -675,7 +679,7 @@ async function status() {
     pool,
     vault,
     vaultError,
-    log: store.log.slice(0, 60),
+    log: store.log.filter((e) => e.at >= (store.logSince ?? 0)).slice(0, 60),
   };
 }
 
@@ -1293,6 +1297,7 @@ const server = createServer(async (req, res) => {
     if (route === "POST /api/vault/reset") {
       if (busy !== null) throw new HttpError(409, `Wait for "${busy}" to finish.`);
       store.vault = undefined;
+      store.logSince = Date.now();
       scriptsCache = null;
       persist();
       return send(res, 200, { ok: true });
