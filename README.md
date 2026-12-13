@@ -20,6 +20,8 @@ parameters through a timelock without ever touching funds.
 For the full protocol specification, see
 [`spec/vault.md`](spec/vault.md).
 
+Pitch deck: [`pitch/weir-pitch.pdf`](pitch/weir-pitch.pdf)
+
 Generated with
 [cardano-init](https://github.com/input-output-hk/cardano-init).
 
