@@ -72,6 +72,12 @@ const S = { status: null, step: 0, working: null };
 const STEPS = ["Asset", "Tranches", "Capital", "Timing", "Governance", "Review"];
 
 const num = (v) => (String(v).trim() === "" ? NaN : Number(v));
+/** A custom adapter row left untouched is ignored, not an error. */
+const blank = (a) => [a.adapterHash, a.receiptPolicy, a.receiptName, a.cap].every((v) => String(v).trim() === "");
+const customs = () => F.custom.map((a, i) => ({ a, i })).filter(({ a }) => !blank(a));
+/** The test pool is a chosen adapter that isn't on chain yet. */
+const poolMissing = () => F.useTest && S.status?.pool && !S.status.pool.launched;
+const poolLaunching = () => S.status?.log?.some((e) => e.action === "Launch strategy pool" && e.status === "pending");
 
 /** Field errors, keyed by field; the same rules the server and the chain apply. */
 function errors() {
@@ -82,8 +88,9 @@ function errors() {
   if (!pctOk(F.bonus)) e.bonus = "0–100%.";
   if (!pctOk(F.reserve)) e.reserve = "0–100%.";
   if (F.useTest && !(num(F.testCap) > 0)) e.testCap = "A positive cap.";
+  if (poolMissing()) e.pool = "The test lending pool isn't launched yet.";
   const seen = new Set();
-  F.custom.forEach((a, i) => {
+  customs().forEach(({ a, i }) => {
     const h = a.adapterHash.trim().toLowerCase();
     const p = a.receiptPolicy.trim().toLowerCase();
     const n = a.receiptName.trim().toLowerCase();
@@ -114,7 +121,7 @@ function errors() {
 const STEP_FIELDS = [
   [],
   ["lock", "minJunior", "bonus"],
-  ["reserve", "testCap", "maxDeployed", "ad"],
+  ["reserve", "testCap", "pool", "maxDeployed", "ad"],
   ["maturity", "admitDelay", "notice", "window", "fillBatch"],
   ["applyDelay", "operatorHash", "stakePool"],
   [],
@@ -127,7 +134,7 @@ function notes() {
   const add = (level, text) => out.push({ level, text });
   const lock = num(F.lock);
   const minJ = num(F.minJunior);
-  const adapters = (F.useTest ? 1 : 0) + F.custom.length;
+  const adapters = (F.useTest ? 1 : 0) + customs().length;
   const maxDep = num(F.maxDeployed);
   const admit = num(F.admitDelay);
   const notice = num(F.notice) * 60;
@@ -145,8 +152,8 @@ function notes() {
   else
     add("info", `Admin (the test wallet's key): every change waits ${F.applyDelay} min, pausing as much as unpausing. The admin can't be replaced, can narrow the adapters but never add one, and can never move funds.`);
   if (F.operator !== "test") add("warn", "The operator isn't the test wallet, so the dashboard can't fill orders or deploy for this vault.");
-  if (F.custom.length > 0) add("info", "The dashboard can deploy only to the test lending pool; custom adapters need their own tooling.");
-  if (!F.useTest && F.custom.length === 0) add("info", "No adapters: all capital stays in the reserve.");
+  if (customs().length > 0) add("info", "The dashboard can deploy only to the test lending pool; custom adapters need their own tooling.");
+  if (!F.useTest && customs().length === 0) add("info", "No adapters: all capital stays in the reserve.");
   return out;
 }
 
@@ -155,7 +162,7 @@ function setupForm() {
   const pct = (v) => Math.round(num(v) * 100);
   const adapters = [
     ...(F.useTest ? [{ kind: "test", capAda: num(F.testCap) }] : []),
-    ...F.custom.map((a) => ({
+    ...customs().map(({ a }) => ({
       kind: "custom",
       adapterHash: a.adapterHash.trim().toLowerCase(),
       receiptPolicy: a.receiptPolicy.trim().toLowerCase(),
@@ -248,7 +255,7 @@ function stepCapital(e) {
   const rows = F.custom
     .map(
       (a, i) => `<div class="adrow">
-        <div class="head"><strong>Custom adapter ${i + 1}</strong><button class="small danger" data-act="ad-del" data-i="${i}">Remove</button></div>
+        <div class="head"><strong>Custom adapter ${i + 1}</strong>${blank(a) ? `<span class="dim">Ignored while empty</span>` : ""}<button class="small danger" data-act="ad-del" data-i="${i}">Remove</button></div>
         <div class="fields">
           <label>Adapter script hash<input data-ad="${i}" data-k="adapterHash" value="${esc(a.adapterHash)}" spellcheck="false"></label>
           <label>Receipt policy id<input data-ad="${i}" data-k="receiptPolicy" value="${esc(a.receiptPolicy)}" spellcheck="false"></label>
@@ -276,7 +283,12 @@ function stepCapital(e) {
           ${pool && !pool.launched ? `<span class="chip warn">not launched</span>` : ""}</div>
         ${F.useTest ? `<div class="fields"><label>Cap (₳)<input data-f="testCap" type="number" min="0" step="any" value="${esc(F.testCap)}"></label></div>${err(e, "testCap")}` : ""}
         <span class="dim">A fake lending protocol the test wallet controls, so a demo can earn or lose on demand. Never on mainnet.${t ? ` Adapter <span class="hash">${short(t.adapterHash)}</span>.` : ""}</span>
-        ${pool && !pool.launched && F.useTest ? `<span class="bad">Launch it from the dashboard first, or leave it out.</span>` : ""}
+        ${poolMissing()
+          ? poolLaunching()
+            ? `<span class="muted">Launching the pool… (about a minute)</span>`
+            : `<span class="bad">Not launched yet. Launch it, or untick it.</span>
+               <div><button class="small" data-act="launch-pool" ${S.working ? "disabled" : ""}>Launch the test pool</button></div>`
+          : ""}
       </div>
       ${rows}
       <button class="small" data-act="ad-add">Add an adapter</button>
@@ -373,7 +385,7 @@ function stepReview(e) {
   const exists = t?.vault && t.vault.phase !== "failed";
   const adapters = [
     ...(F.useTest ? [`Test lending pool, cap ${Number(F.testCap).toLocaleString("en-US")} ₳`] : []),
-    ...F.custom.map((a) => `<span class="hash">${short(a.adapterHash.trim())}</span>, cap ${Number(a.cap).toLocaleString("en-US")} ₳`),
+    ...customs().map(({ a }) => `<span class="hash">${short(a.adapterHash.trim())}</span>, cap ${Number(a.cap).toLocaleString("en-US")} ₳`),
   ];
   const dd = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
   const ns = notes();
@@ -526,9 +538,19 @@ document.addEventListener("click", (e) => {
     case "toggle-test":
       F.useTest = b.checked;
       return render();
-    case "ad-add":
+    case "ad-add": {
       F.custom.push({ adapterHash: "", receiptPolicy: "", receiptName: "", cap: "" });
-      return render();
+      render();
+      const first = document.querySelector(`[data-ad="${F.custom.length - 1}"][data-k="adapterHash"]`);
+      first?.scrollIntoView({ block: "center" });
+      first?.focus();
+      return;
+    }
+    case "launch-pool":
+      return run("Launch test pool", async () => {
+        await api("operator/launch-pool", {});
+        toast("Launching the test pool. It's usable once the chain confirms it.");
+      });
     case "ad-del":
       F.custom.splice(Number(b.dataset.i), 1);
       return render();
