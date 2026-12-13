@@ -22,7 +22,7 @@
   let enabled = false;
   window.cardano = window.cardano ?? {};
   window.cardano.weirdemo = {
-    name: "Demo sponsor wallet",
+    name: "Demo wallet",
     icon: "weir-icon.svg",
     apiVersion: "0.1.0",
     enable: async () => ((enabled = true), api),

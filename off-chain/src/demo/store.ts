@@ -3,15 +3,16 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { OutRef, ScriptName, Tranche, VaultConfig } from "../vault.js";
 
 // The demo's memory between restarts: which vault the dashboard shows,
-// where its scripts were published, and the sponsor's client labels. The
-// chain stays the source of truth for balances; this only holds what the
-// chain cannot tell us (which client an order was for, and the log).
+// where its scripts were published, and its clients. The chain is the
+// source of truth for balances: each client has its own wallet, so their
+// holdings, orders and withdrawals are found by address. This only holds
+// what the chain cannot tell us (names, cost basis, the log).
 
 export type LogEntry = {
   id: number;
   at: number;
-  /** Who signed: the connected sponsor wallet, or our operator key. */
-  actor: "sponsor" | "operator";
+  /** Who signed: "operator" (our team wallet), a client's name, or "connected wallet". */
+  actor: string;
   action: string;
   detail?: string;
   txHash?: string;
@@ -28,10 +29,15 @@ export type Explanation = {
   table?: { tranche: string; before: bigint; after: bigint; priceBefore: number; priceAfter: number }[];
 };
 
-export type Client = { name: string; tranche: Tranche };
+/**
+ * A mock client with a wallet of their own: account `account` of the team
+ * mnemonic (MNEMONIC), so no extra secret is stored.
+ */
+export type Client = { id: number; name: string; address: string };
 
 export type ClientMove = {
-  client: string;
+  /** The address that owns the order or request: how a move is tied to a holder. */
+  owner: string;
   tranche: Tranche;
   kind: "order" | "request";
   /** Lovelace for an order, shares for a request. */
@@ -48,14 +54,14 @@ export type ClientMove = {
 
 export type DemoVault = {
   config: VaultConfig;
-  /** Bech32 address of the sponsor wallet that sponsors the vault. */
+  /** Bech32 address of the sponsor: our team wallet. */
   sponsor: string;
   sponsorLock: bigint;
   /** Reference UTxOs of the published scripts. */
   refs: Partial<Record<ScriptName, OutRef>>;
   phase: "publishing" | "ready" | "live" | "failed";
   createTx?: string;
-  /** The sponsor's clients: mock names, each in one tranche. */
+  /** The fund's clients, each with their own wallet. */
   clients: Client[];
   moves: ClientMove[];
 };
@@ -65,6 +71,8 @@ export type DemoStore = {
   log: LogEntry[];
   /** The dashboard shows only log entries from here on: the current fund's. */
   logSince?: number;
+  /** The next MNEMONIC account to give a new client: every client gets a fresh wallet. */
+  nextAccount?: number;
 };
 
 // JSON with bigints: written as {"$n": "123"}.

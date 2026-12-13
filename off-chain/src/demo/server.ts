@@ -53,8 +53,30 @@ import {
   yieldScriptHash,
 } from "../vault.js";
 import {
+  ADA,
+  adaText,
+  bookResult,
+  checkCanSend,
+  describeTrade,
+  freeUtxos,
+  HttpError,
+  lovelaceIn,
+  markPaid,
+  migrateStore,
+  moveFor,
+  nameOf,
+  newClient,
+  type Payer,
+  pickSeed,
+  positionIn,
+  priceOf,
+  refKey,
+  type TradeBody,
+  trancheOf,
+  trancheTable,
+} from "./logic.js";
+import {
   type Client,
-  type ClientMove,
   type DemoStore,
   type Explanation,
   type DemoVault,
@@ -66,16 +88,19 @@ import {
 
 // Demo server for the tranche-vault dashboard (`just demo`).
 //
-// Roles, as in the architecture: the connected browser wallet is the
-// sponsor. It creates the vault, places deposit orders and withdrawal
-// requests for its clients. This server builds those transactions and
-// the browser wallet only signs them, so the Demeter key never reaches
-// the browser. Our team wallet (MNEMONIC) is the vault's operator and
-// keeper: it fills orders, deploys to the strategy, recalls, settles,
+// Roles: our team wallet (MNEMONIC) is the sponsor, the admin and the
+// operator. It creates the vault and locks the sponsor's first-loss
+// commitment, fills orders, deploys to the strategy, recalls, settles,
 // and administers the test-only fake lending pool ("earn yield",
-// "crash"). Everything is a real preview transaction.
+// "crash"). Each client has a wallet of their own, derived from the same
+// mnemonic (account 1, 2, …): they subscribe to and withdraw from either
+// tranche with it, so on chain a client is their address. A connected
+// browser wallet takes part the same way: this server builds its
+// transactions and the wallet only signs, so the Demeter key never reaches
+// the browser. Everything is a real preview transaction.
 
-const ADA = 1_000_000n;
+/** What one "send test ADA" click gives a client or the connected wallet, from the team wallet. */
+const SEED_ADA = 200n;
 const PORT = Number(process.env.DEMO_PORT ?? 8787);
 const STORE_PATH = resolve("demo.json");
 const WEB_ROOT = resolve("web");
@@ -117,35 +142,74 @@ const teamKeyHash = deserializeAddress(teamAddress).pubKeyHash;
 const fake = fakeLending(blueprint, teamKeyHash, networkId);
 const adapter = fakeAdapter(provider, fake);
 
-const store: DemoStore = loadStore(STORE_PATH);
-if (store.vault !== undefined) store.vault.clients ??= [];
-// Stores from before the bank → sponsor rename.
-for (const e of store.log) if ((e.actor as string) === "bank") e.actor = "sponsor";
-// Stores from before logSince: start the log at the current fund's first publish step.
-if (store.logSince === undefined && store.vault !== undefined) {
-  store.logSince = store.log.find((e) => e.action === "Publish contracts" && e.detail?.startsWith("1/"))?.at;
-}
+const store: DemoStore = migrateStore(loadStore(STORE_PATH));
 const persist = () => saveStore(STORE_PATH, store);
 
 const base = { provider, network };
 
-/**
- * Our wallet as the builders see it, minus every UTxO our own submitted
- * transactions spent: the indexer can list a spent UTxO for a while, and a
- * build that selects it is refused.
- */
-const spentByUs = new Set<string>();
-const teamWallet = {
-  getChangeAddress: () => team.getChangeAddress(),
-  getNetworkId: async () => networkId,
-  getUtxos: async () =>
-    (await team.getUtxos()).filter((u) => !spentByUs.has(`${u.input.txHash}#${u.input.outputIndex}`)),
-  signTx: (tx: string, partialSign?: boolean, returnFullTx?: boolean) => team.signTx(tx, partialSign, returnFullTx),
+// ## Signers: the team wallet and each client's
+//
+// A signer's transactions run one at a time, each after the previous one is
+// confirmed, so no build selects a UTxO another one just spent. Different
+// signers' transactions run side by side.
+
+type Signer = {
+  /** Shown as the log entry's actor. */
+  label: string;
+  address: string;
+  wallet: MeshWallet;
+  /** UTxOs its own submitted transactions spent: the indexer can list them for a while. */
+  spent: Set<string>;
+  chain: Promise<unknown>;
+  busy: string | null;
 };
-const noteSpent = (built: BuiltTx) => {
-  for (const u of built.inputs) spentByUs.add(`${u.txHash}#${u.outputIndex}`);
-};
+
+function signer(label: string, wallet: MeshWallet, address: string): Signer {
+  return { label, address, wallet, spent: new Set(), chain: Promise.resolve(), busy: null };
+}
+
+/** A signer's wallet as the builders see it: minus its spent UTxOs, and the vault's seed. */
+function payerOf(s: Signer) {
+  return {
+    getChangeAddress: async () => s.address,
+    getNetworkId: async () => networkId,
+    // The seed must survive until Create, which spends it explicitly.
+    getUtxos: async () =>
+      freeUtxos(await s.wallet.getUtxos(), s.spent, store.vault?.phase === "live" ? undefined : store.vault?.config.seed),
+    signTx: (tx: string, partialSign?: boolean, returnFullTx?: boolean) => s.wallet.signTx(tx, partialSign, returnFullTx),
+  };
+}
+
+const teamSigner = signer("operator", team, teamAddress);
+const teamWallet = payerOf(teamSigner);
 const asTeam = { ...base, wallet: teamWallet };
+
+const clientSigners = new Map<number, Signer>();
+
+/** Account `account` of the team mnemonic: a client's own wallet. */
+async function clientWallet(account: number): Promise<{ wallet: MeshWallet; address: string }> {
+  const wallet = new MeshWallet({
+    networkId,
+    fetcher: provider,
+    submitter: provider,
+    key: { type: "mnemonic", words: env.mnemonic },
+    accountIndex: account,
+  });
+  await wallet.init();
+  return { wallet, address: await wallet.getChangeAddress() };
+}
+
+async function signerOf(client: Client): Promise<Signer> {
+  let s = clientSigners.get(client.id);
+  if (s === undefined) {
+    const { wallet, address } = await clientWallet(client.id);
+    if (address !== client.address) throw new Error(`${client.name}'s wallet no longer derives to ${client.address}.`);
+    s = signer(client.name, wallet, address);
+    clientSigners.set(client.id, s);
+  }
+  s.label = client.name;
+  return s;
+}
 
 // ## Log
 
@@ -186,24 +250,20 @@ async function confirm(entry: LogEntry, txHash: string, address?: string): Promi
   persist();
 }
 
-// ## Operator transactions, one at a time
+// ## Server-signed transactions, one at a time per signer
 //
-// Each waits for the previous one to be confirmed, so no build selects a
-// UTxO another one just spent. The HTTP call returns once submitted.
+// The HTTP call returns once submitted.
 
-let chain: Promise<unknown> = Promise.resolve();
-let busy: string | null = null;
-
-function serial<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  const run = chain.then(async () => {
-    busy = label;
+function serial<T>(who: Signer, label: string, fn: () => Promise<T>): Promise<T> {
+  const run = who.chain.then(async () => {
+    who.busy = label;
     try {
       return await fn();
     } finally {
-      busy = null;
+      who.busy = null;
     }
   });
-  chain = run.catch(() => undefined);
+  who.chain = run.catch(() => undefined);
   return run;
 }
 
@@ -215,13 +275,17 @@ type OperatorBuild = {
   onConfirmed?: () => Promise<void>;
 };
 
+const operatorTx = (action: string, detail: string | undefined, build: () => Promise<OperatorBuild>) =>
+  signerTx(teamSigner, action, detail, build);
+
 /**
- * Build, sign and submit with the team wallet. Resolves when first submitted.
+ * Build, sign and submit with `who`'s wallet. Resolves when first submitted.
  * A transaction whose validity window closed before a block took it (preview
  * can go two minutes without a block) is rebuilt and resubmitted, up to
  * twice: once its window has passed it can never land, so this is safe.
  */
-function operatorTx(
+function signerTx(
+  who: Signer,
   action: string,
   detail: string | undefined,
   build: () => Promise<OperatorBuild>,
@@ -232,9 +296,9 @@ function operatorTx(
     let markConfirmed: (hash?: string) => void = () => undefined;
     const confirmedAll = new Promise<string | undefined>((r) => (markConfirmed = r));
     let landed: string | undefined;
-    void serial(action, async () => {
+    void serial(who, action, async () => {
       for (let attempt = 1; attempt <= 3; attempt++) {
-        const entry = addLog("operator", action, attempt === 1 ? detail : `${detail ?? ""} (retry ${attempt - 1})`.trim());
+        const entry = addLog(who.label, action, attempt === 1 ? detail : `${detail ?? ""} (retry ${attempt - 1})`.trim());
         let hash: string;
         let hooks: Omit<OperatorBuild, "built">;
         try {
@@ -242,7 +306,7 @@ function operatorTx(
           hooks = rest;
           await built.sign();
           await built.submit();
-          noteSpent(built);
+          for (const u of built.inputs) who.spent.add(refKey(u));
           hash = built.txHash;
           entry.txHash = hash;
           persist();
@@ -263,7 +327,7 @@ function operatorTx(
         }
         if (!settled) resolveSubmitted({ txHash: hash, confirmed: confirmedAll });
         settled = true;
-        await confirm(entry, hash, teamAddress);
+        await confirm(entry, hash, who.address);
         if (entry.status === "confirmed") {
           // Book client moves and the explanation only once the chain has it.
           landed = hash;
@@ -313,7 +377,7 @@ function requireVault(phase?: DemoVault["phase"]): DemoVault {
   return vault;
 }
 
-// ## The sponsor's wallet, as the browser sends it
+// ## The connected wallet, as the browser sends it
 
 type WalletSnapshot = { address: string; utxos: string[] };
 
@@ -322,9 +386,9 @@ function toBech32(address: string): string {
   return Address.fromBytes(HexBlob(address)).toBech32();
 }
 
-function sponsorWallet(snapshot: WalletSnapshot | undefined) {
+function browserWallet(snapshot: WalletSnapshot | undefined) {
   if (snapshot === undefined || typeof snapshot.address !== "string" || !Array.isArray(snapshot.utxos))
-    throw new HttpError(400, "Connect the sponsor wallet first.");
+    throw new HttpError(400, "Connect a wallet first.");
   const address = toBech32(snapshot.address);
   const utxos = snapshot.utxos.map((u) => toMeshUtxo(u));
   return {
@@ -339,41 +403,41 @@ function sponsorWallet(snapshot: WalletSnapshot | undefined) {
 }
 
 /**
- * The sponsor wallet minus coins the chain shows as spent. A browser wallet
+ * The connected wallet minus coins the chain shows as spent. A browser wallet
  * can lag the chain and keep listing coins an earlier transaction used;
  * a build that selects them is refused ("All inputs are spent"). A coin
  * whose transaction the indexer doesn't know yet is kept: it is too new.
  */
-// Coins our own submitted sponsor transactions spend. Until those confirm (and
+// Coins its transactions we submitted spend. Until those confirm (and
 // a while after, while wallet and indexer catch up) the browser wallet still
 // lists them, and a second transaction built on them is refused.
-const sponsorInFlight = new Map<string, { action: string; refs: Set<string>; settledAt?: number }>();
+const browserInFlight = new Map<string, { action: string; refs: Set<string>; settledAt?: number }>();
 const IN_FLIGHT_GRACE_MS = 180_000;
 
 function inFlightRefs(): Set<string> {
   const refs = new Set<string>();
-  for (const [hash, f] of sponsorInFlight) {
-    if (f.settledAt !== undefined && Date.now() - f.settledAt > IN_FLIGHT_GRACE_MS) sponsorInFlight.delete(hash);
+  for (const [hash, f] of browserInFlight) {
+    if (f.settledAt !== undefined && Date.now() - f.settledAt > IN_FLIGHT_GRACE_MS) browserInFlight.delete(hash);
     else for (const r of f.refs) refs.add(r);
   }
   return refs;
 }
 
-/** The sponsor transaction still waiting for the chain, if any. */
-const confirming = () => [...sponsorInFlight.values()].find((f) => f.settledAt === undefined);
+/** The connected wallet's transaction still waiting for the chain, if any. */
+const confirming = () => [...browserInFlight.values()].find((f) => f.settledAt === undefined);
 
-async function liveSponsorWallet(snapshot: WalletSnapshot | undefined) {
-  const raw = sponsorWallet(snapshot);
+async function liveBrowserWallet(snapshot: WalletSnapshot | undefined) {
+  const raw = browserWallet(snapshot);
   const busyRefs = inFlightRefs();
-  const sponsor = { ...raw, utxos: raw.utxos.filter((u) => !busyRefs.has(`${u.input.txHash}#${u.input.outputIndex}`)) };
-  const addresses = [...new Set(sponsor.utxos.map((u) => u.output.address))];
+  const mine = { ...raw, utxos: raw.utxos.filter((u) => !busyRefs.has(`${u.input.txHash}#${u.input.outputIndex}`)) };
+  const addresses = [...new Set(mine.utxos.map((u) => u.output.address))];
   const onChain = new Set(
     (await Promise.all(addresses.map((a) => provider.fetchAddressUTxOs(a))))
       .flat()
       .map((u) => `${u.input.txHash}#${u.input.outputIndex}`),
   );
   const live: UTxO[] = [];
-  for (const u of sponsor.utxos) {
+  for (const u of mine.utxos) {
     if (onChain.has(`${u.input.txHash}#${u.input.outputIndex}`)) live.push(u);
     else if ((await provider.fetchUTxOs(u.input.txHash).catch(() => [])).length === 0) live.push(u);
   }
@@ -382,13 +446,10 @@ async function liveSponsorWallet(snapshot: WalletSnapshot | undefined) {
     throw new HttpError(409, `"${waiting.action}" is still confirming and is using this wallet's coins. Try again once it shows as done.`);
   if (live.length === 0 && raw.utxos.length > 0)
     throw new HttpError(409, "Your wallet hasn't caught up with the chain yet: every coin it lists is already spent. Wait a minute (or reopen the wallet) and try again.");
-  return { ...sponsor, utxos: live, wallet: { ...sponsor.wallet, getUtxos: async () => live } };
+  return { ...mine, utxos: live, wallet: { ...mine.wallet, getUtxos: async () => live } };
 }
 
-const lovelaceIn = (u: UTxO) =>
-  BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
-
-// ## Pending sponsor transactions: built here, signed in the browser
+// ## Pending connected-wallet transactions: built here, signed in the browser
 
 type PendingBuild = {
   built: BuiltTx;
@@ -403,7 +464,7 @@ function offer(p: PendingBuild) {
   return { txHash: p.built.txHash, tx: p.built.tx, fee: p.built.fee };
 }
 
-// ## Demo sponsor wallet (DEMO_WALLET=1, for recordings)
+// ## Demo browser wallet (DEMO_WALLET=1, for recordings)
 //
 // A CIP-30 wallet the page can connect to without an extension. Its key is
 // HEADLESS_DEMO_MNEMONIC from .env.local, held here; the page asks this server for
@@ -461,96 +522,6 @@ async function poolStatus() {
   }
 }
 
-function moveFor(vault: DemoVault, txHash: string) {
-  return vault.moves.find((m) => m.txHash === txHash);
-}
-
-function requestMoveFor(vault: DemoVault, e: QueueEntry) {
-  return vault.moves.find(
-    (m) =>
-      m.kind === "request" &&
-      m.status === "placed" &&
-      m.amount === e.shares &&
-      m.tranche === e.tranche &&
-      m.insertedAt === e.insertedAt,
-  );
-}
-
-type Book = Pick<VaultState, "seniorShares" | "seniorValue" | "juniorShares" | "juniorValue">;
-
-/**
- * Mark paid requests, with what each got: `amounts` when the builder says,
- * else the entry's shares at the price of `book`, the book it was paid on.
- */
-function markPaid(vault: DemoVault, paid: QueueEntry[], book: Book, amounts?: bigint[]) {
-  paid.forEach((e, i) => {
-    const move = requestMoveFor(vault, e);
-    if (move === undefined) return;
-    move.status = "paid";
-    const [shares, value] =
-      e.tranche === "senior" ? [book.seniorShares, book.seniorValue] : [book.juniorShares, book.juniorValue];
-    move.payout = amounts?.[i] ?? (shares === 0n ? 0n : (e.shares * value) / shares);
-  });
-}
-
-// ## Explanations: what a result does to each tranche (spec *Yield split*, *Recall*)
-
-const adaText = (lovelace: bigint) =>
-  `${(Number(lovelace) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })} ADA`;
-const priceOf = (value: bigint, shares: bigint) => (shares === 0n ? 1 : Number(value) / Number(shares));
-const pctText = (part: bigint, whole: bigint) =>
-  whole === 0n ? "0%" : `${((Number(part) / Number(whole)) * 100).toFixed(1)}%`;
-
-/** How the vault books `result` (a gain, or a loss when negative) on book `s`. */
-function bookResult(s: VaultState, result: bigint, bonusBps: bigint) {
-  if (result >= 0n) {
-    const weigh = (shares: bigint, value: bigint) => (shares === 0n ? 0n : value);
-    let wS = weigh(s.seniorShares, s.seniorValue);
-    let wJ = weigh(s.juniorShares, s.juniorValue);
-    if (wS + wJ === 0n) [wS, wJ] = [s.seniorShares, s.juniorShares];
-    const proRata = wS + wJ === 0n ? 0n : (result * wS) / (wS + wJ);
-    const senior = yieldSeniorShare(s, result, bonusBps);
-    const junior = result - senior;
-    const lines = [
-      `A gain of ${adaText(result)} is split by the vault's yield script.`,
-      `Pro-rata by tranche value, seniors hold ${pctText(wS, wS + wJ)} of the book, so their share would be ${adaText(proRata)}.`,
-      `Juniors take the first loss, so ${Number(bonusBps) / 100}% of the seniors' share (${adaText(proRata - senior)}) moves to them as a bonus.`,
-      `Result: seniors +${adaText(senior)}, juniors +${adaText(junior)}.`,
-    ];
-    return { senior, junior, lines };
-  }
-  const loss = -result;
-  const junior = loss < s.juniorValue ? loss : s.juniorValue;
-  const senior = loss - junior;
-  const lines = [
-    `A loss of ${adaText(loss)}.`,
-    senior === 0n
-      ? `Juniors absorb losses first: they lose ${adaText(junior)} of their ${adaText(s.juniorValue)} buffer, and seniors are untouched.`
-      : `Juniors absorb losses first: their whole ${adaText(junior)} buffer is wiped out.`,
-    ...(senior === 0n ? [] : [`Only then do seniors lose the remaining ${adaText(senior)}.`]),
-  ];
-  return { senior: -senior, junior: -junior, lines };
-}
-
-function trancheTable(s: VaultState, dSenior: bigint, dJunior: bigint): Explanation["table"] {
-  return [
-    {
-      tranche: "senior",
-      before: s.seniorValue,
-      after: s.seniorValue + dSenior,
-      priceBefore: priceOf(s.seniorValue, s.seniorShares),
-      priceAfter: priceOf(s.seniorValue + dSenior, s.seniorShares),
-    },
-    {
-      tranche: "junior",
-      before: s.juniorValue,
-      after: s.juniorValue + dJunior,
-      priceBefore: priceOf(s.juniorValue, s.juniorShares),
-      priceAfter: priceOf(s.juniorValue + dJunior, s.juniorShares),
-    },
-  ];
-}
-
 async function liveState(): Promise<{ vault: DemoVault; state: VaultState } | null> {
   const vault = store.vault;
   if (vault === undefined || vault.phase !== "live") return null;
@@ -558,7 +529,23 @@ async function liveState(): Promise<{ vault: DemoVault; state: VaultState } | nu
   return read === undefined ? null : { vault, state: read.state };
 }
 
-async function vaultStatus(vault: DemoVault) {
+const unitOf = (vaultHash: string, tranche: Tranche) => vaultHash + Buffer.from(tranche).toString("hex");
+
+/** ADA and vault units at an address, from the chain. */
+async function holdings(address: string, vaultHash: string | undefined) {
+  const utxos = await provider.fetchAddressUTxOs(address).catch(() => [] as UTxO[]);
+  const total = (unit: string) =>
+    utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
+  return {
+    lovelace: total("lovelace"),
+    units: {
+      senior: vaultHash === undefined ? 0n : total(unitOf(vaultHash, "senior")),
+      junior: vaultHash === undefined ? 0n : total(unitOf(vaultHash, "junior")),
+    },
+  };
+}
+
+async function vaultStatus(vault: DemoVault, wallet?: string) {
   const params = vault.config.params;
   const summary = {
     phase: vault.phase,
@@ -606,9 +593,11 @@ async function vaultStatus(vault: DemoVault) {
     amount: o.amount,
     owner: o.order.owner,
     expiresAt: o.order.expiresAt,
-    client: moveFor(vault, o.utxo.input.txHash)?.client,
+    client: nameOf(vault, o.order.owner, wallet),
+    clientId: vault.clients.find((c) => c.address === o.order.owner)?.id,
+    mine: o.order.owner === wallet,
   }));
-  const queue: Record<Tranche, unknown[]> = { senior: [], junior: [] };
+  const queue: Record<Tranche, { owner: string; shares: bigint }[]> = { senior: [], junior: [] };
   const heads: Partial<Record<Tranche, QueueEntry>> = {};
   for (const tranche of ["senior", "junior"] as Tranche[]) {
     const view = await readQueue(provider, scripts, tranche, networkId);
@@ -620,7 +609,7 @@ async function vaultStatus(vault: DemoVault) {
       shares: n.entry.shares,
       insertedAt: n.entry.insertedAt,
       payableAt: payableFrom(params, n.entry),
-      client: requestMoveFor(vault, n.entry)?.client,
+      client: nameOf(vault, n.entry.owner, wallet),
     });
     queue[tranche] = [...view.linked.map(node(true)), ...view.unlinked.map(node(false))];
   }
@@ -660,34 +649,20 @@ async function vaultStatus(vault: DemoVault) {
     rewards = 0n;
   }
   const price = { senior: priceOf(s.seniorValue, s.seniorShares), junior: priceOf(s.juniorValue, s.juniorShares) };
-  const clients = vault.clients.map((c) => {
-    const mine = vault.moves.filter((m) => m.client === c.name);
-    const sum = (f: (m: ClientMove) => bigint) => mine.reduce((t, m) => t + f(m), 0n);
-    const invested = sum((m) => (m.kind === "order" && m.status === "filled" ? m.amount : 0n));
-    const pendingIn = sum((m) => (m.kind === "order" && m.status === "placed" ? m.amount : 0n));
-    const bought = sum((m) => (m.kind === "order" && m.status === "filled" ? (m.shares ?? 0n) : 0n));
-    const queued = sum((m) => (m.kind === "request" && m.status === "placed" ? m.amount : 0n));
-    const redeemed = sum((m) => (m.kind === "request" && m.status === "paid" ? m.amount : 0n));
-    const paidOut = sum((m) => (m.kind === "request" && m.status === "paid" ? (m.payout ?? 0n) : 0n));
-    const units = bought - queued - redeemed;
-    const p = price[c.tranche];
-    const value = BigInt(Math.floor(Number(units) * p));
-    const queuedValue = BigInt(Math.floor(Number(queued) * p));
-    return {
-      ...c,
-      invested,
-      pendingIn,
-      units,
-      queued,
-      value,
-      paidOut,
-      yield: value + queuedValue + paidOut - invested,
-    };
-  });
+  /** One holder's position in each tranche: units on chain, plus their cost basis and payouts. */
+  const positionOf = async (address: string) => {
+    const held = await holdings(address, scripts.vaultHash);
+    const at = (t: Tranche) =>
+      positionIn(t, { address, units: held.units[t], moves: vault.moves, orders, queue: queue[t], price: price[t] });
+    return { lovelace: held.lovelace, senior: at("senior"), junior: at("junior") };
+  };
+  const clients = await Promise.all(vault.clients.map(async (c) => ({ ...c, ...(await positionOf(c.address)) })));
+  const you = wallet === undefined ? null : { address: wallet, ...(await positionOf(wallet)) };
   return {
     ...summary,
     contracts,
     clients,
+    you,
     price,
     address: scripts.address,
     state: s,
@@ -704,7 +679,7 @@ async function vaultStatus(vault: DemoVault) {
   };
 }
 
-async function status() {
+async function status(wallet?: string) {
   const [teamAda, pool, now] = await Promise.all([
     walletAda(teamAddress),
     poolStatus(),
@@ -714,7 +689,7 @@ async function status() {
   let vaultError: string | undefined;
   if (store.vault !== undefined) {
     try {
-      vault = await vaultStatus(store.vault);
+      vault = await vaultStatus(store.vault, wallet);
     } catch (error) {
       vaultError = errorText(error);
       vault = { phase: store.vault.phase, moves: store.vault.moves };
@@ -724,7 +699,8 @@ async function status() {
     network: env.network,
     chainTime: now,
     team: { address: teamAddress, lovelace: teamAda },
-    busy,
+    seedAda: SEED_ADA,
+    busy: teamSigner.busy,
     pool,
     vault,
     vaultError,
@@ -732,24 +708,7 @@ async function status() {
   };
 }
 
-/** The sponsor wallet as the dashboard shows it: address, ADA and vault units. */
-async function walletInfo(snapshot: WalletSnapshot | undefined) {
-  // For the header only: never fail, fall back to what the wallet says.
-  const sponsor = await liveSponsorWallet(snapshot).catch(() => sponsorWallet(snapshot));
-  const total = (unit: string) =>
-    sponsor.utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
-  let units: Record<Tranche, bigint> | null = null;
-  if (store.vault !== undefined && store.vault.phase !== "publishing" && store.vault.phase !== "failed") {
-    const { vaultHash } = await scriptsOf(store.vault);
-    units = {
-      senior: total(vaultHash + Buffer.from("senior").toString("hex")),
-      junior: total(vaultHash + Buffer.from("junior").toString("hex")),
-    };
-  }
-  return { address: sponsor.address, lovelace: total("lovelace"), units, isSponsor: store.vault?.sponsor === sponsor.address };
-}
-
-// ## Vault setup: our key publishes and registers, the sponsor signs Create
+// ## Vault setup: our team wallet publishes, registers and creates it, as sponsor
 
 async function pickStakePool(): Promise<string> {
   const configured = (process.env.DEMO_STAKE_POOL ?? "").trim();
@@ -773,20 +732,22 @@ const bps = (v: unknown, fallback: number) => {
   return BigInt(n);
 };
 
-async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
+async function setupVault(body: { form?: SetupForm }) {
   if (store.vault !== undefined && store.vault.phase !== "failed")
     throw new HttpError(409, "A vault already exists. Reset the demo to create another.");
-  const sponsor = await liveSponsorWallet(body.wallet);
   const form = body.form ?? {};
   const sponsorLock = BigInt(Math.round(Number(form.sponsorLockAda ?? 100))) * ADA;
   if (sponsorLock < 0n) throw new HttpError(400, "The sponsor lock can't be negative.");
   const pool = await poolStatus();
   if (!pool.launched) throw new HttpError(409, "Launch the strategy pool first.");
 
-  // The seed is the sponsor's largest UTxO; the sponsor must not spend it before Create.
-  const seed = [...sponsor.utxos].sort((a, b) => (lovelaceIn(b) > lovelaceIn(a) ? 1 : -1))[0];
-  if (seed === undefined || lovelaceIn(seed) < sponsorLock + 20n * ADA)
-    throw new HttpError(400, "The sponsor wallet needs a UTxO of at least the sponsor lock + 20 ADA.");
+  // The seed is the team wallet's largest UTxO; publishing leaves it alone (see payerOf).
+  const seed = pickSeed(await teamWallet.getUtxos(), sponsorLock);
+  if (seed === undefined)
+    throw new HttpError(
+      400,
+      `The team wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the preview faucet: ${teamAddress}`,
+    );
 
   const juniorBonusBps = bps(form.juniorBonusBps, 2_000);
   const config: VaultConfig = {
@@ -811,16 +772,11 @@ async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
   };
   const vault: DemoVault = {
     config,
-    sponsor: sponsor.address,
+    sponsor: teamAddress,
     sponsorLock,
     refs: {},
     phase: "publishing",
-    clients: [
-      { name: "Ana Pereira", tranche: "senior" },
-      { name: "Bruno Costa", tranche: "senior" },
-      { name: "Carla Méndez", tranche: "junior" },
-      { name: "Diego Ramos", tranche: "junior" },
-    ],
+    clients: [],
     moves: [],
   };
   store.vault = vault;
@@ -832,8 +788,8 @@ async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
 }
 
 /**
- * Publish the vault's scripts and register its credentials with our key.
- * Resumable: batches already published are skipped.
+ * Publish the vault's scripts, register its credentials and create it,
+ * all with the team wallet. Resumable: steps already done are skipped.
  */
 async function publishAndRegister(vault: DemoVault): Promise<void> {
   vault.phase = "publishing";
@@ -865,7 +821,7 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
         vault.refs[name as ScriptName] = { txHash: utxo!.input.txHash, outputIndex: utxo!.input.outputIndex };
       persist();
     }
-    await serial("Register contracts", async () => {
+    await serial(teamSigner, "Register contracts", async () => {
       const entry = addLog("operator", "Register contracts", "withdraw-0 credentials of the vault, yield and adapter");
       try {
         await registerVaultSkipping(asTeam, await scriptsOf(vault), [fake.adapterHash]);
@@ -878,6 +834,20 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
     });
     vault.phase = "ready";
     persist();
+    const { confirmed } = await operatorTx("Create vault", `sponsor locks ${vault.sponsorLock / ADA} ADA as junior`, async () => {
+      const scripts = await scriptsOf(vault);
+      const built = await createVault({
+        ...asTeam,
+        scripts,
+        config: vault.config,
+        sponsor: vault.sponsor,
+        sponsorLock: vault.sponsorLock,
+      });
+      return { built, after: () => (vault.createTx = built.txHash) };
+    });
+    if ((await confirmed) === undefined) throw new Error("Create did not land.");
+    vault.phase = "live";
+    persist();
   } catch (error) {
     const entry = addLog("operator", "Fund setup stopped", "retry to resume from the last published step");
     fail(entry, error);
@@ -886,151 +856,125 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
   }
 }
 
-// ## Sponsor transactions
+// ## Clients and their trades
+//
+// A client's trades are signed here with their own wallet; the connected
+// browser wallet's are built here and signed in the browser. Either way the
+// order or request is owned by the trader's address.
 
-type SponsorBody = {
-  wallet?: WalletSnapshot;
-  kind?: string;
-  tranche?: Tranche;
-  amountAda?: number;
-  shares?: string;
-  client?: string;
-  order?: { txHash: string; outputIndex: number };
-};
-
-const trancheOf = (t: unknown): Tranche => {
-  if (t !== "senior" && t !== "junior") throw new HttpError(400, "Pick a tranche.");
-  return t;
-};
-
-/** The client an order or request is for, and their tranche slot. */
-function clientOf(vault: DemoVault, body: SponsorBody): { client: string; tranche: Tranche } {
-  const found = vault.clients.find((c) => c.name === body.client);
-  if (found !== undefined) return { client: found.name, tranche: found.tranche };
-  return { client: (body.client ?? "").trim() || "Sponsor", tranche: trancheOf(body.tranche) };
-}
-
-function addClient(body: { name?: unknown; tranche?: unknown }): Client {
-  const vault = requireVault();
-  const name = String(body.name ?? "").trim().slice(0, 40);
-  if (name === "") throw new HttpError(400, "Enter the client's name.");
-  if (vault.clients.some((c) => c.name.toLowerCase() === name.toLowerCase()))
-    throw new HttpError(409, `${name} is already a client.`);
-  const client: Client = { name, tranche: trancheOf(body.tranche) };
-  vault.clients.push(client);
-  persist();
-  return client;
-}
-
-async function buildForSponsor(body: SponsorBody) {
-  const sponsor = await liveSponsorWallet(body.wallet);
-  const input = { ...base, wallet: sponsor.wallet };
+/** Build an order, a withdrawal request or a cancel for the holder at `owner`, paid by `payer`. */
+async function buildTrade(
+  payer: Payer,
+  owner: string,
+  body: TradeBody,
+): Promise<{ built: BuiltTx; onConfirmed: (txHash: string) => void }> {
+  const vault = requireVault("live");
+  const scripts = await scriptsOf(vault);
+  const input = { ...base, wallet: payer, scripts, params: vault.config.params };
   switch (body.kind) {
-    case "create": {
-      const vault = requireVault("ready");
-      const scripts = await scriptsOf(vault);
-      const built = await createVault({
-        ...input,
-        scripts,
-        config: vault.config,
-        sponsor: vault.sponsor,
-        sponsorLock: vault.sponsorLock,
-      });
-      return offer({
-        built,
-        action: "Create vault",
-        detail: `sponsor locks ${vault.sponsorLock / ADA} ADA as junior`,
-        onSubmitted: (txHash) => {
-          vault.phase = "live";
-          vault.createTx = txHash;
-        },
-      });
-    }
     case "order": {
-      const vault = requireVault("live");
-      const { client, tranche } = clientOf(vault, body);
+      const tranche = trancheOf(body.tranche);
       const amount = BigInt(Math.round(Number(body.amountAda ?? 0) * 1_000_000));
-      if (amount <= 0n) throw new HttpError(400, "Enter an amount.");
-      const { built } = await placeOrder({
-        ...input,
-        scripts: await scriptsOf(vault),
-        params: vault.config.params,
-          ...timing(vault),
-        tranche,
-        amount,
-      });
-      return offer({
+      const { built } = await placeOrder({ ...input, ...timing(vault), tranche, amount, owner });
+      return {
         built,
-        action: "Subscribe",
-        detail: `${client}: ${Number(amount) / 1e6} ADA into ${tranche}`,
-        onSubmitted: (txHash) =>
-          vault.moves.push({ client, tranche, kind: "order", amount, txHash, status: "placed" }),
-      });
+        onConfirmed: (txHash) => vault.moves.push({ owner, tranche, kind: "order", amount, txHash, status: "placed" }),
+      };
     }
     case "request": {
-      const vault = requireVault("live");
-      const { client, tranche } = clientOf(vault, body);
+      const tranche = trancheOf(body.tranche);
       const shares = BigInt(body.shares ?? "0");
-      if (shares <= 0n) throw new HttpError(400, "Enter a number of units.");
       // Any UTxO without shares serves as the seed of the node's key.
-      const seed = sponsor.utxos.find((u) => u.output.amount.length === 1 && lovelaceIn(u) >= 3n * ADA);
-      if (seed === undefined) throw new HttpError(400, "The sponsor wallet needs a plain ADA UTxO of at least 3 ADA.");
+      const seed = (await payer.getUtxos()).find((u) => u.output.amount.length === 1 && lovelaceIn(u) >= 3n * ADA);
+      if (seed === undefined) throw new HttpError(400, "The wallet needs a plain ADA UTxO of at least 3 ADA. Send it some test ADA.");
       const { built, entry } = await requestWithdrawal({
         ...input,
-        scripts: await scriptsOf(vault),
-        params: vault.config.params,
-          ...timing(vault),
         tranche,
         shares,
-        owner: sponsor.address,
+        owner,
         seed,
         ...timing(vault, REQUEST_WINDOW_MS),
       });
-      return offer({
+      return {
         built,
-        action: "Redeem",
-        detail: `${client}: ${(Number(shares) / 1e6).toLocaleString("en-US")} ${tranche} units`,
-        onSubmitted: (txHash) =>
-          vault.moves.push({
-            client,
-            tranche,
-            kind: "request",
-            amount: shares,
-            txHash,
-            status: "placed",
-            insertedAt: entry.insertedAt,
-          }),
-      });
+        onConfirmed: (txHash) =>
+          vault.moves.push({ owner, tranche, kind: "request", amount: shares, txHash, status: "placed", insertedAt: entry.insertedAt }),
+      };
     }
     case "cancel": {
-      const vault = requireVault("live");
-      const scripts = await scriptsOf(vault);
       const items = await readOrders(provider, scripts, vault.config.params, networkId);
       const item = items.find(
         (i) => i.utxo.input.txHash === body.order?.txHash && i.utxo.input.outputIndex === body.order?.outputIndex,
       );
       if (item === undefined) throw new HttpError(404, "Order not found (already filled?).");
-      const built = await cancelOrder({ ...input, scripts, item, ...timing(vault) });
-      return offer({
+      if (item.order.owner !== owner) throw new HttpError(403, "Only the order's owner can cancel it.");
+      const built = await cancelOrder({ ...input, item, ...timing(vault) });
+      return {
         built,
-        action: "Cancel order",
-        detail: `${Number(item.amount) / 1e6} ADA ${item.order.tranche}`,
-        onSubmitted: () => {
+        onConfirmed: () => {
           const move = moveFor(vault, item.utxo.input.txHash);
           if (move !== undefined) move.status = "cancelled";
         },
-      });
+      };
     }
     default:
       throw new HttpError(400, `Unknown transaction "${body.kind}".`);
   }
 }
 
-async function submitForSponsor(body: { txHash?: string; witness?: string }) {
+function clientById(id: unknown): Client {
+  const client = requireVault().clients.find((c) => c.id === Number(id));
+  if (client === undefined) throw new HttpError(404, "No such client.");
+  return client;
+}
+
+async function addClient(body: { name?: unknown }): Promise<Client> {
+  const vault = requireVault();
+  // A fresh account of the team mnemonic: every client gets a wallet of their own.
+  const { id, name } = newClient(vault, store.nextAccount, body.name);
+  store.nextAccount = id + 1;
+  const { wallet, address } = await clientWallet(id);
+  const client: Client = { id, name, address };
+  clientSigners.set(id, signer(name, wallet, address));
+  vault.clients.push(client);
+  persist();
+  return client;
+}
+
+/** A client's trade, signed with their wallet. */
+async function clientTrade(id: unknown, body: TradeBody) {
+  const client = clientById(id);
+  const { action, detail } = describeTrade(client.name, body);
+  const who = await signerOf(client);
+  return signerTx(who, action, detail, async () => {
+    const { built, onConfirmed } = await buildTrade(payerOf(who), client.address, body);
+    return { built, after: () => onConfirmed(built.txHash) };
+  });
+}
+
+/** Send test ADA from the team wallet. */
+async function sendTestAda(address: string, to: string) {
+  const lovelace = SEED_ADA * ADA;
+  checkCanSend(await walletAda(teamAddress), lovelace, teamAddress);
+  return operatorTx("Send test ADA", `${SEED_ADA.toLocaleString("en-US")} ADA to ${to}`, async () => {
+    const builder = new TxBuilder({ network, provider });
+    return { built: await builder.build([output({ address, value: { lovelace } })], { payer: teamWallet }) };
+  });
+}
+
+/** A connected-wallet trade: built here, signed in the browser, then sent to submitForWallet. */
+async function buildForWallet(body: TradeBody & { wallet?: WalletSnapshot }) {
+  const { action, detail } = describeTrade("Your wallet", body);
+  const mine = await liveBrowserWallet(body.wallet);
+  const { built, onConfirmed } = await buildTrade(mine.wallet, mine.address, body);
+  return offer({ built, action, detail, onSubmitted: onConfirmed });
+}
+
+async function submitForWallet(body: { txHash?: string; witness?: string }) {
   const p = body.txHash === undefined ? undefined : pending.get(body.txHash);
   if (p === undefined) throw new HttpError(404, "That transaction expired. Build it again.");
   if (typeof body.witness !== "string") throw new HttpError(400, "Missing the wallet's signature.");
-  const entry = addLog("sponsor", p.action, p.detail);
+  const entry = addLog("connected wallet", p.action, p.detail);
   try {
     await p.built.addWitnesses(body.witness);
     await p.built.submit();
@@ -1044,7 +988,7 @@ async function submitForSponsor(body: { txHash?: string; witness?: string }) {
     refs: new Set(p.built.inputs.map((u) => `${u.txHash}#${u.outputIndex}`)),
     settledAt: undefined as number | undefined,
   };
-  sponsorInFlight.set(p.built.txHash, flight);
+  browserInFlight.set(p.built.txHash, flight);
   entry.txHash = p.built.txHash;
   persist();
   void confirm(entry, p.built.txHash).then(() => {
@@ -1068,22 +1012,8 @@ async function operatorAction(action: string, body: OperatorBody) {
         built: await launchPool({ ...asTeam, fake, adminKeyHash: teamKeyHash }),
       }));
     }
-    case "faucet": {
-      const address = toBech32(String(body.address ?? ""));
-      const lovelace = BigInt(Math.round(Number(body.amountAda ?? 1000))) * ADA;
-      const available = await walletAda(teamAddress);
-      // Keep a little back for our own fees: fills, deploys and recalls.
-      if (available < lovelace + 50n * ADA)
-        throw new HttpError(
-          409,
-          `Our operator wallet has only ${adaText(available)}, not enough to send ${adaText(lovelace)}. ` +
-            `Refill it from the preview faucet: ${teamAddress}`,
-        );
-      return operatorTx("Send test ADA", `${(lovelace / ADA).toLocaleString("en-US")} ADA to the sponsor wallet`, async () => {
-        const builder = new TxBuilder({ network, provider });
-        return { built: await builder.build([output({ address, value: { lovelace } })], { payer: teamWallet }) };
-      });
-    }
+    case "faucet":
+      return sendTestAda(toBech32(String(body.address ?? "")), "your wallet");
     case "fill": {
       const vault = requireVault("live");
       return operatorTx("Fill orders", "mint units at today's price, then pay the queue", async () => {
@@ -1110,7 +1040,7 @@ async function operatorAction(action: string, body: OperatorBody) {
                 move.status = "filled";
                 move.shares = f.shares;
               }
-              const who = move?.client ?? "An order";
+              const who = nameOf(vault, o.order.owner) ?? "An order";
               const unitPrice = Number(o.amount) / Number(f.shares);
               lines.push(
                 `${who}: ${adaText(o.amount)} bought ${(Number(f.shares) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 })} ${o.order.tranche} units at ${unitPrice.toFixed(4)} ADA per unit.`,
@@ -1151,7 +1081,7 @@ async function operatorAction(action: string, body: OperatorBody) {
         return {
           built,
           after: (entry) => {
-            const names = paid.map((e) => requestMoveFor(vault, e)?.client);
+            const names = paid.map((e) => nameOf(vault, e.owner));
             markPaid(vault, paid, { seniorShares: 0n, seniorValue: 0n, juniorShares: 0n, juniorValue: 0n }, amounts);
             entry.explain = {
               title: "Redemptions paid in queue order",
@@ -1293,15 +1223,6 @@ async function operatorAction(action: string, body: OperatorBody) {
 
 // ## HTTP
 
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -1348,7 +1269,10 @@ const server = createServer(async (req, res) => {
       return;
     }
     const route = `${req.method} ${url.pathname}`;
-    if (route === "GET /api/status") return send(res, 200, await status());
+    if (route === "GET /api/status") {
+      const wallet = url.searchParams.get("wallet");
+      return send(res, 200, await status(wallet ? toBech32(wallet) : undefined));
+    }
     if (route === "GET /api/demo-wallet") return send(res, 200, await demoWalletState());
     if (req.method !== "POST") throw new HttpError(405, "Use POST.");
     const body = await readBody(req);
@@ -1360,25 +1284,32 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { phase: "publishing" });
     }
     if (route === "POST /api/vault/reset") {
-      if (busy !== null) throw new HttpError(409, `Wait for "${busy}" to finish.`);
+      if (teamSigner.busy !== null) throw new HttpError(409, `Wait for "${teamSigner.busy}" to finish.`);
       store.vault = undefined;
       store.logSince = Date.now();
       scriptsCache = null;
       persist();
       return send(res, 200, { ok: true });
     }
-    if (route === "POST /api/wallet") return send(res, 200, await walletInfo(body.wallet as WalletSnapshot | undefined));
-    if (route === "POST /api/clients") return send(res, 200, addClient(body));
-    if (route === "POST /api/sponsor/build") {
+    if (route === "POST /api/clients") return send(res, 200, await addClient(body));
+    const clientRoute = url.pathname.match(/^\/api\/clients\/(\d+)\/(seed|trade)$/);
+    if (clientRoute !== null) {
+      if (clientRoute[2] === "seed") {
+        const client = clientById(clientRoute[1]);
+        return send(res, 200, { txHash: (await sendTestAda(client.address, client.name)).txHash });
+      }
+      return send(res, 200, { txHash: (await clientTrade(clientRoute[1], body as TradeBody)).txHash });
+    }
+    if (route === "POST /api/wallet/build") {
       try {
-        return send(res, 200, await buildForSponsor(body as SponsorBody));
+        return send(res, 200, await buildForWallet(body as TradeBody & { wallet?: WalletSnapshot }));
       } catch (error) {
         const waiting = confirming();
         if (waiting === undefined || error instanceof HttpError) throw error;
         throw new HttpError(409, `"${waiting.action}" is still confirming and holds some of this wallet's coins, so there isn't enough free to build this. Try again once it shows as done. (${errorText(error)})`);
       }
     }
-    if (route === "POST /api/sponsor/submit") return send(res, 200, await submitForSponsor(body));
+    if (route === "POST /api/wallet/submit") return send(res, 200, await submitForWallet(body));
     const operator = url.pathname.match(/^\/api\/operator\/([a-z-]+)$/);
     if (operator !== null) {
       const { txHash } = await operatorAction(operator[1]!, body as OperatorBody);
@@ -1392,7 +1323,10 @@ const server = createServer(async (req, res) => {
   }
 });
 
+// A setup cut short by a restart picks up where it stopped.
+if (store.vault?.phase === "publishing" || store.vault?.phase === "ready") void publishAndRegister(store.vault);
+
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`weir demo on http://localhost:${PORT}  (network ${env.network})`);
-  console.log(`  operator / keeper wallet: ${teamAddress}`);
+  console.log(`  team wallet (sponsor, admin, operator): ${teamAddress}`);
 });
