@@ -4,1015 +4,1171 @@
 
 ## Overview
 
-Weir is a structured-finance vault on Cardano. It pools depositors'
-funds, earns yield on them, and splits yield and losses between two
-classes of depositor. Junior capital absorbs losses first, protecting
-senior capital, and withdrawals are paid in a fixed order that no
-admin can change.
+Weir is a structured-finance vault on Cardano. It pools depositor
+capital, earns yield on that capital, and allocates gains and losses
+between two classes of depositor:
 
-Depositors choose a tranche:
+- **Senior** depositors are protected by junior capital and are always
+  paid out first.
+- **Junior** depositors absorb losses first in exchange for a share of
+  senior yield.
 
-- **senior**: protected by junior capital;
-- **junior**: absorbs losses first, in exchange for a yield bonus.
+The vault holds part of its capital on hand as a **reserve** and
+deploys the rest into allow-listed on-chain protocols through
+**adapters**.
 
-Part of the capital stays in the vault as a **reserve**. The rest is
-deployed into allow-listed on-chain protocols through **adapters**.
+Deposits and withdrawals follow distinct paths:
 
-Withdrawals go through a queue:
+- **Deposits** begin as deposit orders created by users and filled by
+  an operator. Every fill also settles due withdrawals.
+- **Withdrawals** enter a deterministic queue. All senior requests are
+  paid before any junior request, and requests within each tranche are
+  paid in the order they were made (provided they are admitted within
+  `admit_delay`; see *Queue ordering*).
 
-- all senior requests are paid before any junior request;
-- within a tranche, requests are paid in the order they were made.
+Anyone can process the queue, trigger recalls, harvest staking rewards,
+or wind down a matured vault. An optional admin, backed by a
+contracts-library Settings instance, can tune operational parameters
+through a timelock but can never move funds.
 
-Both rules assume each request is linked into the queue within
-`admit_delay` of being made. A request linked later can be overtaken;
-see *Queue ordering*.
+### Lifecycle
 
-Anyone can process the queue. An optional admin, through a
-contracts-library Settings instance, can tune the vault but never move
-funds.
+```
+Create
+  │
+  ├── Deposits:    PlaceOrder ──▶ Fill (or Cancel)
+  ├── Capital:     Deploy ──▶ Harvest / Recall
+  ├── Withdrawals: Request ──▶ Admit ──▶ Settle (or paid by Fill/Recall)
+  │
+  └── Exit:        WindDown ──▶ Recall all ──▶ Release ──▶ Settle all ──▶ Close
+```
 
 ## Design principles
 
-1. **Exits are never blocked.** No admin action, pause or setting
-   stops the queue, recalls or withdrawals.
+1. **Exits are never blocked.** No admin action, pause, or setting can
+   halt the withdrawal queue, recalls, or settlements.
 2. **The admin never touches funds.** The admin cannot move assets,
-   mint shares or change tranche balances. The adapters funds can go
-   to are fixed at creation; the admin can only narrow that set.
+   mint shares, or alter tranche balances. Allowed adapters are fixed
+   at creation; the admin can only narrow that set or lower caps.
 3. **Variants are new instances, not upgrades.** Yield rules, exit
-   rules and the asset are fixed at creation. Users move to a new
-   variant by withdrawing and depositing again.
+   rules, and the vault asset are fixed at creation. Migrating to a new
+   variant means withdrawing from the old vault and depositing into the
+   new one.
 
 ## Actors
 
 | Actor | Role |
 |---|---|
-| Senior depositor | Deposits through an order, withdraws through the queue. Paid before any junior; loses money only once junior value is gone. |
-| Junior depositor | As senior, but absorbs losses first and earns `junior_bonus_bps` of senior's yield. Before wind-down, a withdrawal waits `junior_notice` and must keep junior above `min_junior_bps` of the vault. |
-| Sponsor | Creates the vault and funds its UTxOs' minimum ADA. May commit junior capital, locked until wind-down. Gets the minimum ADA, stake deposit and last rewards back at Close. |
-| Operator | Fills deposit orders (Fill) and moves reserve into protocols (Deploy). Cannot hold up exits: every Fill also pays due withdrawals, and Deploy is refused while any are due. |
-| Admin (optional, M-of-N) | Changes settings through a timelock: pause deposits, narrow adapters, change the stake pool or operator, start wind-down. |
-| Keeper (anyone) | Runs the permissionless transactions: Admit, Settle, Recall, Harvest, WindDown, Release and Close. |
-
-## Parameters
-
-Fixed at creation.
-
-| Parameter            | Meaning                                             |
-|----------------------|-----------------------------------------------------|
-| `asset`              | Vault asset. Lovelace is a special case.            |
-| `min_junior_bps`     | Junior's minimum share of total tranche value.      |
-| `junior_bonus_bps`   | Share of senior yield moved to junior. 0 = pro-rata. |
-| `min_reserve_bps`    | Reserve floor as a share of total vault value.      |
-| `yield_script`       | Hash of the yield script. See *Yield split*.        |
-| `adapters`           | The only adapters ever usable: `List<AdapterEntry>`, each `{ adapter_hash, receipt, cap }`. Hashes and receipt tokens are unique, caps > 0, and a receipt is a native token other than `asset`. |
-| `settings`           | `None` (no admin) or `Some(settings NFT)`.          |
-| `stake_pool`         | Initial pool for the reserve's stake.               |
-| `maturity`           | Time after which anyone can start wind-down. Mandatory. |
-| `junior_notice`      | How long a junior request waits before it can be paid. |
-| `max_validity_width` | Widest validity range accepted on Request, Fill, Deploy and Recall. |
-| `admit_delay`        | Minimum age of a request before it can be paid. A few minutes. |
-| `max_deployed_entries` | Most adapters holding a position at once. Bounds the state datum. |
-| `operator`           | Credential that fills orders. Replaced by Settings' `operator` when there is a Settings instance. |
-| `fill_batch`         | Requests a Fill or Recall must pay when that many are payable. At least 1. Set from execution-budget benchmarks: a Recall with a gain must fit this many payouts. |
-| `seed`               | One-shot `OutputReference` for the state NFT.       |
-
-`seed` is a parameter of `vault_state`, `stake_pool` of
-`vault_stake`, and `junior_bonus_bps` of the yield script. The rest
-form `vault`'s `VaultParams` (see *Script wiring*).
-
-Ratios are integers in basis points (10,000 bps = 100%), each in
-`0..=10_000`. Checks cross-multiply instead of dividing, so they are
-exact: `junior_value * 10_000 >= min_junior_bps * total`.
-
-Create checks `min_junior_bps` and `min_reserve_bps`. It cannot check
-`junior_bonus_bps` or `yield_script`, since `vault` knows the yield
-script only by hash. A yield script that rejects every split (for
-instance, `junior_bonus_bps` out of range) makes every gainful Recall
-fail, and exits waiting on a Recall stall. So both are checked when
-the vault is verified: `yield_script` must be `pro_rata_yield`
-applied to an in-range `junior_bonus_bps`. Off-chain script
-derivation refuses anything else.
-
-The admin credential and the timelock (`apply_delay`) are parameters
-of the Settings instance, not of the vault, but the vault still pins
-them. Its `settings` parameter names the Settings NFT, whose policy
-id is the Settings script's hash, which covers that script's
-parameters. A different admin or timelock means a different NFT.
-
-Settings authorises the admin with
-`contracts_library/authorization.is_authorized`: a key credential
-must sign; a script credential (native M-of-N multisig) must approve
-through a withdraw-0 withdrawal, so its stake credential must be
-registered.
-
-## Assets
-
-- **State NFT.** Policy `vault_state`, name `state`. Minted once, from
-  `seed`; marks the state UTxO. Never leaves the vault address.
-  `vault_state` accepts any burn of it, since burning needs its UTxO
-  spent and only Close allows that.
-- **Share tokens.** Policy `vault`, names `senior` and `junior`.
-  Fungible.
-- **Queue root tokens.** Policy `vault`, name `root` plus a tranche
-  byte (0 senior, 1 junior). One per tranche, minted by Create. Mark
-  each queue's root.
-- **Queue node tokens.** Policy `vault`, name `node` plus the node's
-  28-byte key. At 32 bytes, no node name can equal a root or share
-  name. One per pending request, minted by Request, burned when paid.
-- **Genesis marker.** Policy `vault`, name `genesis`. Minted by Create
-  into its own UTxO at the vault address, with no datum and the
-  sponsor's lovelace. Fill reads it to prove the vault came from
-  Create (see *Script wiring*). It does not move until Close burns it,
-  so the reference never goes stale.
-- **Order tokens.** Policy `vault`, name `order`. Fungible, one per
-  deposit order. Minted by PlaceOrder, burned by Fill or Cancel.
-- **Settings NFT.** From contracts-library. Marks the Settings UTxO,
-  which the vault reads as a reference input.
-- **Receipt tokens.** A protocol's fungible claim on its pool. The
-  vault keeps each position as receipts in the state UTxO.
-
-Every mint or burn under the `vault` policy is checked as a whole:
-the exact set of names and quantities.
-
-## Settings
-
-The vault reads a `contracts_library/settings` instance (the
-precompiled `settings_typed` from `@contracts-library/meshjs`) by its
-NFT. Every change is proposed, waits `apply_delay`, then applies.
-
-`settings_typed` only accepts a `current` value shaped
-`Constr(0, [_])`, so `VaultSettings` is wrapped in a single-field
-record. Its fields:
-
-- `deposits_paused: Bool`. Blocks deposits and deployments only.
-- `adapters: List<AdapterLimit>`, each `{ adapter_hash, cap }`.
-  Narrows the `adapters` parameter: an adapter is usable only if it is
-  in both lists, at the lower cap. Entries not in the parameter are
-  ignored, so a compromised admin can stop deployments but not
-  redirect funds.
-- `wind_down: Bool`. Read by WindDown; see *Wind-down*.
-- `stake_pool: PoolId`. Starts as the `stake_pool` parameter. See
-  *Staking*.
-- `operator: Credential`. Starts as the `operator` parameter.
-
-The delay is symmetric: pausing waits as long as unpausing. Making
-risk-reducing changes immediate needs a library feature or logic of
-our own; see [`future-work.md`](future-work.md). The cost is limited
-because a pause never blocks exits.
-
-Admin rotation is not supported in v1. The admin credentials are
-parameters of the Settings instance, which the vault pins, so rotating
-means a new vault. An M-of-N script that manages its own signer set
-could rotate within the credential; that is out of scope for v1.
-
-**Settings `Close`.** Settings has a `Close` redeemer that burns the
-NFT immediately, with no delay. The Settings reference input can then
-never be supplied again, so:
-
-- no exit path (Request, Admit, Settle, Recall, Harvest, Cancel)
-  requires it;
-- Fill and Deploy require it, so `Close` stops them for good;
-- wind-down can no longer be triggered through Settings, only at
-  `maturity`. Until then the vault takes no deposits, and exits keep
-  working.
-
-`maturity` is mandatory so that `Close` cannot strand the sponsor
-lock. Open-ended vaults are future work.
-
-When `settings` is `None` there is no admin: deposits are never
-paused, the `operator` and `adapters` parameters apply for the
-vault's life, and `maturity` is the only wind-down trigger.
+| Senior depositor | Deposits via orders and withdraws via the queue. Paid before any junior; loses principal only after junior value reaches zero. |
+| Junior depositor | Deposits via orders and withdraws via the queue. Absorbs losses first in exchange for a yield bonus. Before wind-down, exits wait a notice period and must keep junior capital above the minimum ratio. |
+| Sponsor | Creates the vault and supplies the min-UTxO ADA for its permanent UTxOs. May commit junior capital that stays locked until wind-down. Reclaims the min-UTxO ADA, stake deposit, and final staking rewards at Close. |
+| Operator | Fills deposit orders (`Fill`) and deploys reserve into protocols (`Deploy`). Cannot starve exits: every `Fill` pays due withdrawals, and `Deploy` is refused while any withdrawal is due. |
+| Admin (optional, M-of-N) | Updates settings through a timelock: pause deposits, narrow adapters, change the stake pool or operator, or initiate wind-down. |
+| Keeper (anyone) | Submits permissionless maintenance transactions: `Admit`, `Settle`, `Recall`, `Harvest`, `WindDown`, `Release`, and `Close`. |
 
 ## Vault state
 
-The state UTxO sits at the exact vault address (payment `vault`,
-stake `vault_stake`) with the state NFT and an inline `VaultState`
-datum (`on-chain/lib/weir/types.ak`):
+A single state UTxO lives at the vault address (payment credential
+`vault`, stake credential `vault_stake`). It carries the state NFT and
+an inline `VaultState` datum (`on-chain/lib/weir/types.ak`) with these
+fields:
 
-- `senior_shares`, `junior_shares`: shares outstanding per tranche.
+- `senior_shares`, `junior_shares`: outstanding shares in each tranche.
   `junior_shares` includes `sponsor_locked`.
-- `senior_value`, `junior_value`: book value per tranche, in `asset`.
-- `deployed: Pairs<ScriptHash, Position>`: each adapter's position,
-  `{ principal, receipts }`. Principal is at cost; losses count when
-  realised. New positions are appended.
-- `sponsor: Address`: receives the sponsor lock at Release, and the
-  sponsor's lovelace, `stake_deposit` and last rewards at Close.
-- `sponsor_locked: Int`: junior shares booked to the sponsor but not
-  yet minted, so none can leave early.
-- `min_utxo: Int`: the sponsor's lovelace in the state UTxO.
-- `stake_deposit: Int`: what the sponsor paid to register
-  `vault_stake` at Create, or 0 if someone else registered it. The
-  ledger does not expose the refund amount, so Close reads it here.
-- `wound_down: Bool`.
+- `senior_value`, `junior_value`: accounting value of each tranche in
+  `asset`.
+- `deployed`: `Pairs<ScriptHash, Position>`, tracking each adapter's
+  `{ principal, receipts }`. Principal is recorded at cost, and losses
+  are recognized only when realized. New positions are appended.
+- `sponsor`: `Address` that receives the unlocked junior shares at
+  `Release` and the sponsor's lovelace, `stake_deposit`, and final
+  rewards at `Close`.
+- `sponsor_locked`: junior shares credited to the sponsor but not yet
+  minted, preventing early exit.
+- `min_utxo`: sponsor's min-UTxO lovelace held in the state UTxO.
+- `stake_deposit`: lovelace paid by the sponsor to register
+  `vault_stake` at `Create`, or `0` if another party registered it
+  first. The ledger does not expose the deregistration refund amount,
+  so `Close` reads it from this field.
+- `wound_down`: `Bool` indicating whether wind-down has started.
 
-Share price per tranche is `value / shares`. Every division rounds in
-the vault's favour.
+Each tranche's share price is `value / shares`. Every integer division
+in the protocol rounds in the vault's favour.
 
 ### Accounting identity
 
-Every transaction keeps:
+Every transaction preserves:
 
 ```
 senior_value + junior_value == reserve + sum(deployed)
 ```
 
-`sum(deployed)` sums principal. `reserve` is the vault asset in the
-state UTxO, excluding `min_utxo`. The state UTxO's value must be
-exactly: the state NFT, each position's receipts, `min_utxo` lovelace,
-and `senior_value + junior_value - sum(deployed)` of `asset`. Checking
-that value enforces the identity and rejects stray tokens.
+Here `sum(deployed)` is the sum of deployed principals, and `reserve`
+is the amount of `asset` in the state UTxO (excluding `min_utxo`).
 
-### State contention
+Validators enforce this identity by checking the exact value of the
+state UTxO: it must contain only the state NFT, the recorded receipts
+for every deployed position, `min_utxo` lovelace, and
+`senior_value + junior_value - sum(deployed)` of `asset`. Checking the
+exact value also prevents stray tokens from being attached to the state
+UTxO.
 
-The reserve and receipts live only in the state UTxO, so every Fill,
-payout, Deploy and Recall spends it, and only one can land per block.
-No actor can use that to keep exits out:
+## Yield split
 
-- deposits go through orders, which touch no shared UTxO; only the
-  operator turns them into state spends, and every Fill also pays the
-  queue;
-- Deploy is refused while any request is payable or waiting on a
-  Recall;
-- Recall must make progress and also pays the queue;
-- Harvest needs rewards above zero, about once an epoch; WindDown,
-  Release and Close happen once.
+Gains and losses are recognized when realized: at `Harvest` (for ADA
+staking rewards) or at `Recall` (when protocol receipts are redeemed
+for more or less than their recorded principal).
 
-A keeper running Settle can make a pending Fill fail and need
-rebuilding. That delays deposits, not exits.
+Losses reduce `junior_value` first. `senior_value` is reduced only
+after `junior_value` reaches zero.
 
-## Min-UTxO lovelace
+Gains are split by a dedicated yield script,
+`pro_rata_yield(junior_bonus_bps)`. Its redeemer, `YieldSplit`, carries
+the pre-event tranche balances, the gain `y`, and senior's share of
+`y`. The vault checks that the redeemer matches its own state and `y`,
+so the yield script needs no direct access to the state UTxO and cannot
+be disturbed by payouts happening in the same `Recall`.
 
-Min-UTxO lovelace belongs to whoever created the UTxO and goes back to
-them when it is spent. It is never part of the reserve or of tranche
-values.
+Weights `w_senior` and `w_junior` equal the tranche values before the
+gain is added, except that a tranche with zero shares has weight `0`.
+If both weights are `0`, share counts are used instead.
 
-| UTxO             | Funded by              | Returned                      |
-|------------------|------------------------|-------------------------------|
-| Vault state      | Sponsor, at Create     | At Close                      |
-| Queue root       | Sponsor, at Create     | At Close                      |
-| Genesis marker   | Sponsor, at Create     | At Close                      |
-| Queue node       | Requester              | With the payout               |
-| Deposit order    | Owner                  | With the shares, or on Cancel |
+1. Senior's pro-rata share is
+   `p = floor(y * w_senior / (w_senior + w_junior))`.
+2. If junior has shares, `floor(p * junior_bonus_bps / 10_000)` is
+   transferred from `p` to junior.
+3. Junior receives `y - senior_part`, so rounding favours junior and
+   the two parts sum to `y`.
 
-Each UTxO records its amount in its datum, because the ledger minimum
-follows a protocol parameter that can change.
+The vault itself checks only that neither part is negative and that an
+empty tranche receives nothing. A different split rule requires a
+different yield script, which means a new vault.
 
-### State UTxO headroom
+Because yield raises the share price only when realized and withdrawals
+are priced when paid, a depositor can buy in just before `Harvest` or a
+gainful `Recall`, request withdrawal right after, and exit at the
+higher price once `admit_delay` passes. That captures `D / (V + D)` of
+the tranche's share of the event. This yield-capture window is limited
+by the junior floor (for senior deposits) and `junior_notice` (for
+junior deposits), cannot occur while deposits are closed, and covers at
+most one epoch of staking rewards per harvest. It is accepted in v1;
+alternatives are listed in [`future-work.md`](future-work.md).
 
-The state's `min_utxo` is fixed at Create and cannot be topped up. If
-the state UTxO outgrew it, it could fall below the ledger minimum as
-the reserve drains, and every transition, exits included, would fail.
-The datum and value grow with positions, so:
+## Junior exits
 
-- the state UTxO is bounded: `deployed` holds at most
-  `max_deployed_entries` entries (enforced by Deploy), receipts come
-  only from the `adapters` parameter, and every other field has a
-  fixed shape. Sizing assumes integers stay below 2^64;
-- Create funds `min_utxo` for the largest state UTxO, plus a margin
-  chosen at creation (default 0): `max_deployed_entries` positions,
-  each a receipt under its own policy with the longest allowed name,
-  plus the vault asset. Scripts cannot read protocol parameters, so
-  this is checked when the vault is verified.
+Because share tokens are fungible, the vault cannot track when a given
+share was minted and cannot enforce per-deposit lock-ups. Instead, v1
+protects senior depositors during normal operation with three rules:
 
-Residual risk:
+- **Notice period.** A junior withdrawal cannot be paid until
+  `junior_notice` has elapsed since its `Request`.
+- **Junior floor.** No junior payout may reduce junior's share of total
+  vault value below `min_junior_bps`.
+- **No cancellation.** Withdrawal requests cannot be cancelled,
+  so a junior holder cannot queue early and keep a running notice
+  period as a free option.
 
-- a rise in `coinsPerUTxOByte` larger than the margin;
-- share totals far above 2^64, possible after deposits into a tranche
-  whose price has collapsed to dust. Each extra datum byte costs a few
-  thousand lovelace, and the sizing's slack absorbs small overruns.
-  Past that, in an ADA vault the payout that would leave the reserve
-  near zero fails, so the last exits wait; in other vaults the Fill
-  that grows the datum fails, so deposits into that tranche stop.
-
-### Queue UTxO top-up
-
-Queue UTxOs need no margin. Whenever Admit or Settle continues a root
-or node, the submitter may add lovelace to it and raise its recorded
-`min_utxo` by the same amount:
-
-- lovelace only, never shares or the vault asset; the value check
-  stays exact against the new `min_utxo`;
-- the lovelace belongs to the element: a node's owner gets it with the
-  payout, the sponsor gets a root's at Close;
-- the ledger checks the continued output with its datum, so the
-  top-up also covers a datum grown by a wider `min_utxo`.
-
-A rise in `coinsPerUTxOByte` therefore never traps a node or freezes a
-queue: anyone willing to pay can continue it. Off-chain code funds
-queue UTxOs at the exact minimum.
+A junior holder who anticipates a loss cannot exit immediately. If the
+loss is realized within `junior_notice`, the junior still bears it.
+Because losses count only when realized on-chain, this protects seniors
+only against losses realized before the notice period expires.
 
 ## Queue
 
-Each tranche has a linked list of UTxOs at the exact vault address,
-sorted by request time. A Request creates a node without touching any
-shared UTxO, so no one can block it. A separate, permissionless Admit
-links the node into the list at the place its timestamp fixes.
+Each tranche has its own singly linked list of UTxOs at the vault
+address, ordered by request time. Submitting a `Request` creates an
+unlinked **node** carrying the withdrawal **entry** (owner, shares, and
+timestamp) without spending any shared UTxO, so no one can block a user
+from joining. A separate, permissionless `Admit` transaction splices
+unlinked nodes into the list starting from the tranche's **root**.
 
-Terms: a **node** is the queue UTxO; its **entry** is the request it
-carries (owner, shares, time). Each queue starts at a **root**.
-
-### Elements
-
-Each queue UTxO has an inline `QueueElement` datum:
-
-- **Root** (`QueueRoot { tranche, min_utxo, next }`): holds exactly its
-  root token and `min_utxo` lovelace. Sorts before every node.
-- **Node** (`QueueNode { key, entry, next }`): holds exactly its node
-  token, `entry.shares` shares of the tranche and `entry.min_utxo`
-  lovelace. `entry` (`QueueEntry`) holds the owner's full payout
-  address, the tranche, the shares, `inserted_at` and `min_utxo`.
-
-A node is **unlinked** from Request until Admit links it, then
-**linked** until it is paid.
-
-**Position.** A node's position is `(inserted_at, key)`, compared
-lexicographically. Keys are unique, so the order is strict.
-
-**Key.** `blake2b_224(tx_id ++ output_index as 2 big-endian bytes)` of
-the outref named in the Request redeemer's `seed` field, which the
-Request must spend. (This is unrelated to the `seed` parameter of
-`vault_state`.) An outref is spent once, so keys are unique. Naming
-it, rather than using the first input, keeps the key stable when a
-wallet's coin selection adds inputs.
-
-**Link.** `next` is a `QueueLink { at, key }`:
-
-- the next node's position, for a linked node with a successor;
-- `queue_end = (2^64 - 1, 0xff * 28)` at the tail; it sorts after
-  every position;
-- `queue_unlinked = (2^32, 0x00 * 28)` on a node not yet admitted; it
-  is never compared.
-
-The link holds the successor's position, not just its key, so Admit
-can check order without reading the successor (a read could be
-invalidated by a concurrent spend). A Request's time must be strictly
-between `2^32` and `2^64 - 1`, so no real position equals a marker.
-
-**Link width.** Every link encodes to the same size: `key` is 28
-bytes and `at` is in `[2^32, 2^64)`, which real timestamps and both
-markers satisfy. Relinking keeps a UTxO's value, so if it could grow
-the datum, a node funded for a short link could not be continued, and
-one cheap Request could block the queue. With a fixed width, the
-ledger's min-UTxO check at creation covers every later relink.
-
-**Authenticity.** A queue UTxO's datum is trusted because the UTxO
-holds its own root or node token. Only Create and Request mint them,
-into outputs whose address, value and datum are checked, and every
-continuation changes only the link and `min_utxo`.
+A node moves through three states: unlinked (after `Request`), linked
+(after `Admit`), and burned (when paid by `Settle`, `Fill`, or
+`Recall`).
 
 ### Queue ordering
 
-- **Joining cannot be blocked.** Request spends no vault UTxO and
-  reads nothing.
-- **Races cannot reorder.** Admit places a node by its position, not
-  by when it is linked. Losing a race only delays the link.
-- **Races end.** Admit spends the node's predecessor P. Others can
-  keep changing P only by linking nodes that sort between P and its
-  successor. Timestamps cannot be backdated, so once the node's own
-  `inserted_at` and the validity width of competing requests have
-  passed, P changes only finitely often.
-- **Withholding.** Whoever links can leave other nodes unlinked and
-  link their own. So a node is paid only once it is `admit_delay` old,
-  giving its owner time to link it. A node left unlinked longer (owner
-  offline, no keeper) can be overtaken by later requests, and an
-  unlinked senior node can let juniors be paid first. Once linked it
-  takes its sorted place, so it is delayed, never lost.
-- **Narrow windows sort earlier.** `inserted_at` is the Request's
-  validity upper bound, so a later request with a narrower window can
-  sort first. Wallets should use narrow windows.
-- **Ties** within a timestamp are broken by key. A requester can grind
-  keys to win a tie; this only reorders requests with the same
+Because `Request` spends no shared vault UTxO and reads no state, no
+party can block or invalidate a user's request.
+
+`Admit` inserts a node according to its `(inserted_at, key)` position
+rather than the time it is admitted. Competing `Admit` transactions
+cannot reorder requests; losing a race only requires retrying against
+the updated predecessor.
+
+Those races always terminate. `Admit` spends the node's predecessor `P`,
+and other transactions can modify `P` only by inserting nodes that sort
+between `P` and `P`'s current successor. Because timestamps cannot be
+backdated, once the node's `inserted_at` and the validity windows of
+competing requests have passed, `P` can change only finitely many
+times.
+
+A keeper can still withhold admission of other users' nodes while
+admitting its own. To prevent skipping ahead, no node can be paid until
+`admit_delay` has passed since its `inserted_at`, giving its owner time
+to admit it directly. A node left unlinked past `admit_delay` (for
+example, if its owner is offline and no keeper admits it) can be
+overtaken by later requests, and an unlinked senior node will not block
+junior payouts. Once linked, it takes its sorted place, so it can be
+delayed but not lost. As a result, every exit waits at least
+`admit_delay` and requires a second transaction (`Admit`) from either a
+keeper or the owner.
+
+Other ordering properties:
+
+- `inserted_at` is taken from the `Request` transaction's validity
+  upper bound. A later request with a narrower validity window can sort
+  ahead of an earlier request with a wide window; wallets should use
+  narrow validity windows.
+- Identical timestamps are broken by `key`. A requester can grind keys
+  to win a tie, which affects only requests sharing the exact same
   timestamp.
-- **Spam.** There is no minimum request, so holdings can be split into
-  one-share entries. Unlinked spam does nothing. Linked spam delays
-  the requests behind it by about (entries / batch size) blocks; it
-  cannot block an exit, lose an entry or reorder older entries. Each
-  entry costs fees plus min-UTxO lovelace, returned at payout. Combined
-  with withholding, an attacker can link a burst of earlier-timestamped
-  dust ahead of a waiting entry; the delay bound is the same.
-- **Min-UTxO rises** do not trap nodes: Admit can top up the nodes it
-  continues (see *Queue UTxO top-up*). Whoever links pays; an owner
-  linking their own node gets it back at payout.
+- There is no minimum withdrawal size, so a holder can split shares
+  into one-share requests. Unlinked spam has no effect. Linked spam
+  delays entries behind it by roughly `entries / batch_size` blocks,
+  costing transaction fees plus refundable min-UTxO lovelace; it cannot
+  block exits, drop entries, or reorder older entries. Combined with
+  withholding, an attacker can admit a burst of earlier-timestamped
+  dust ahead of a waiting entry under the same delay bound.
+- Increases in the ledger's min-UTxO parameter do not trap nodes,
+  because `Admit` can top up any node it continues (see *Queue UTxO
+  top-up*). Whoever submits `Admit` pays the top-up; an owner admitting
+  their own node gets it back with the payout.
 
-Every exit therefore waits at least `admit_delay` and needs a second
-transaction, Admit, from a keeper or the owner.
+### Elements
 
-The aiken-design-patterns linked list is not used: its elements hold
-only lovelace and one list token, so a node could not hold shares
-under the same `vault` policy, and it removes one node per
-transaction, which rules out batch settlement.
+Every queue UTxO carries an inline `QueueElement` datum:
+
+- **Root** (`QueueRoot { tranche, min_utxo, next }`): holds only its
+  root token and `min_utxo` lovelace. It sorts before every node.
+- **Node** (`QueueNode { key, entry, next }`): holds only its node
+  token, `entry.shares` of the tranche's share token, and
+  `entry.min_utxo` lovelace. `entry` (`QueueEntry`) records the owner's
+  full payout address, the tranche, `shares`, `inserted_at`, and
+  `min_utxo`.
+
+A node's **position** is the pair `(inserted_at, key)`, compared
+lexicographically. Because keys are unique, the ordering is strict.
+
+A node's **key** is `blake2b_224(tx_id ++ output_index)` (with
+`output_index` encoded as 2 big-endian bytes) computed over the
+`OutputReference` named in the `Request` redeemer's `seed` field.
+(This is unrelated to `vault_state`'s `seed` parameter.) The `Request`
+transaction must spend that output, guaranteeing uniqueness. Naming the
+outref explicitly keeps the key stable even when a wallet's coin
+selection adds extra inputs.
+
+Each `next` field is a `QueueLink { at, key }` taking one of three
+forms:
+
+- the successor's `(inserted_at, key)` for a linked element followed by
+  another node;
+- `queue_end = (2^64 - 1, 0xff * 28)` at the tail of the list, sorting
+  after every real position;
+- `queue_unlinked = (2^32, 0x00 * 28)` on an unlinked node, never used
+  in comparisons.
+
+Storing the successor's full position in `next` lets `Admit` verify
+ordering without referencing the successor UTxO, which could otherwise
+be invalidated by a concurrent spend. `Request` requires `inserted_at`
+to fall strictly between `2^32` and `2^64 - 1`, so no real position can
+collide with either sentinel.
+
+Every `QueueLink` encodes to the same byte width (`key` is always 28
+bytes and `at` is always in `[2^32, 2^64)`). Relinking never grows the
+datum, so a node funded at the ledger minimum on creation remains valid
+across every subsequent relink and cannot jam the queue.
+
+Queue datums are authenticated by the root or node token each UTxO
+carries. Only `Create` and `Request` can mint those tokens, into
+outputs whose address, value, and datum are validated, and every
+continuation modifies only `next` and `min_utxo`.
+
+## Settings
+
+An optional admin governs operational settings through a
+`contracts_library/settings` instance (the precompiled `settings_typed`
+validator shipped in `@contracts-library/meshjs`), identified by its
+Settings NFT and read as a reference input. Every settings change must
+be proposed, wait `apply_delay`, and then be applied.
+
+`VaultSettings` contains five fields:
+
+- `deposits_paused: Bool`: halts new deposits (`Fill`) and deployments
+  (`Deploy`) without affecting exits.
+- `adapters: List<AdapterLimit>` (`{ adapter_hash, cap }`): narrows the
+  immutable `adapters` parameter. An adapter is usable only if it
+  appears in both lists, at the lower of the two caps. Entries absent
+  from the immutable parameter are ignored, so a compromised admin can
+  stop deployments but cannot redirect capital.
+- `wind_down: Bool`: enables `WindDown` before `maturity` (see
+  *Wind-down*).
+- `stake_pool: PoolId`: active delegation target, initialized from the
+  `stake_pool` parameter (see *Staking*).
+- `operator: Credential`: active operator, initialized from the
+  `operator` parameter.
+
+The `apply_delay` timelock is symmetric: pausing deposits waits as long
+as unpausing them. Making risk-reducing changes immediate would require
+a library feature or custom logic (see
+[`future-work.md`](future-work.md)); the practical impact is limited
+because pausing never affects exits.
+
+Admin rotation is not supported in v1. The admin credential is a fixed
+parameter of the Settings script pinned by the vault's Settings NFT, so
+changing admins requires deploying a new vault (unless the admin
+credential is an M-of-N script managing its own signer set, which is
+out of scope for v1).
+
+The Settings validator provides a `Close` redeemer that burns the
+Settings NFT immediately with no timelock, making the Settings
+reference input permanently unavailable. To ensure this cannot harm
+depositors:
+
+- No exit path (`Request`, `Admit`, `Settle`, `Recall`, `Harvest`,
+  `Cancel`) reads Settings.
+- `Fill` and `Deploy` require Settings, so closing Settings stops
+  deposits and deployments permanently.
+- `WindDown` can still be triggered after `maturity` without Settings.
+
+For this reason `maturity` is mandatory in v1: otherwise closing
+Settings could strand `sponsor_locked` forever. Open-ended vaults are
+deferred to [`future-work.md`](future-work.md).
+
+When `settings` is `None`, the vault has no admin: deposits are never
+paused, the creation-time `operator`, `stake_pool`, and `adapters`
+apply for the vault's lifetime, and `maturity` is the sole wind-down
+trigger.
+
+## Adapters
+
+Each external protocol is integrated through a dedicated withdraw-0
+adapter script that knows the NFT authenticating that protocol's state.
+Its redeemer is `AdapterCall { vault, action }`, supporting two
+actions:
+
+- `Supply { amount, receipts }` (used by `Deploy`): verifies that the
+  minted `receipts` are worth at least `amount` at the protocol's rate.
+- `Redeem { receipts, amount }` (used by `Recall`): verifies that the
+  returned `amount` is at least what `receipts` are worth.
+
+The adapter reads the exchange rate from the protocol's state UTxO as
+it existed before the transaction. While the external protocol's own
+validators enforce its accounting, the adapter prevents a transaction
+builder from skimming the vault's receipts or returned funds (for
+example, by supplying alongside the vault in the same transaction and
+pocketing the difference).
+
+The vault requires the adapter's withdrawal with a redeemer naming the
+vault's own hash and the exact amounts reflected in its state
+transition. Because the redeemer binds to a single vault hash, two
+vaults cannot share one adapter invocation.
+
+`Deploy` may use an adapter only if it is allow-listed in the
+`adapters` parameter (and in Settings `adapters`, when Settings is
+configured). `Recall` requires only that the vault currently holds a
+position at that adapter.
+
+An external protocol qualifies for an adapter only if:
+
+- Positions are represented by fungible receipt tokens whose value in
+  `asset` can be read from an NFT-authenticated state UTxO.
+- Receipts can be held by a script address.
+- Deposits and withdrawals settle atomically in the transaction that
+  submits them.
+- The exchange rate is derived from the protocol's own accounting
+  rather than a market price. If a third party could move the rate via
+  a trade, an attacker could manipulate the price and trigger a
+  `Recall` to force a loss on juniors. AMM liquidity tokens do not
+  qualify.
+
+Lending pools and accounting-priced yield vaults meet these criteria.
+Order- or batcher-based protocols are out of scope for v1: they would
+require a "funds in flight" term in the accounting identity and would
+introduce a new stall mode if the batcher stopped filling orders.
+
+For devnet and testnet testing, the repository includes `fake_lending`
+and `fake_adapter`. Each receipt is worth `claim / receipts`, and the
+test pool's admin can arbitrarily lower `claim` (simulating a loss),
+remove liquidity (simulating a shortage), raise both (simulating a
+gain), or mint receipts. Never allow-list them on mainnet.
+
+## Staking
+
+In an ADA vault, staking rewards earned on the reserve are vault yield.
+In non-ADA vaults, only min-UTxO lovelace is staked; `Harvest` is
+refused, and all staking rewards go to the sponsor at `Close`.
+
+`vault_stake` is the vault address's stake credential, so both the
+reserve and all queue UTxOs are staked under it. Its `publish` handler
+accepts only:
+
+- stake credential registration;
+- delegation to the configured pool (Settings' `stake_pool` if Settings
+  is present, otherwise the `stake_pool` parameter);
+- vote delegation to the predefined *Always Abstain* option;
+- deregistration, only in a transaction that burns the state NFT
+  (`Close`).
+
+Its `withdraw` handler requires the state NFT to be spent in the same
+transaction so that vault logic runs. The vault's shared guards then
+permit staking withdrawals only during `Harvest` (which credits rewards
+to tranche values) and `Close` (which pays them to the sponsor),
+preventing anyone from draining rewards alongside an unrelated vault
+transaction.
+
+`Create` registers and delegates `vault_stake` in a single certificate
+and records the deposit in `stake_deposit`, staking the reserve from
+the first deposit. Because `vault_stake`'s hash is known in advance and
+stake registration requires no witness, someone may register it before
+`Create`. In that case `Create` only delegates and sets
+`stake_deposit = 0`, and `Close` refuses to deregister `vault_stake` so
+no one can claim another party's registration deposit. Early
+registration of the other withdraw-0 script credentials is likewise
+harmless.
+
+Anyone may submit a delegation certificate targeting the configured
+pool. Changing the pool requires a timelocked Settings update (or is
+impossible without Settings). If the configured pool retires, rewards
+stop accruing while principal remains unaffected. Vote delegation is
+restricted to *Always Abstain* so no party can direct the vault's
+governance weight.
+
+`vault_stake` does not use `withdraw_zero.accept_registration` because
+it must also authorize delegation and deregistration. ADA deployed into
+an external protocol is staked under that protocol's stake credential.
+
+## Parameters
+
+All parameters are fixed at creation. Ratios are expressed as integers
+in basis points (`10,000 bps = 100%`), each in `0..=10_000`. On-chain
+ratio checks cross-multiply rather than divide so they are exact (for
+example, `junior_value * 10_000 >= min_junior_bps * total`).
+
+### Economics
+
+| Parameter | Meaning |
+|---|---|
+| `asset` | Vault asset. Lovelace is handled as a special case. |
+| `min_junior_bps` | Junior's minimum share of total tranche value before wind-down. |
+| `junior_bonus_bps` | Share of senior yield redirected to junior (`0` = pure pro-rata). |
+| `min_reserve_bps` | Minimum reserve floor as a share of total vault value after `Deploy`. |
+| `yield_script` | Hash of the yield script (see *Yield split*). |
+| `adapters` | Immutable allow-list of usable adapters: `List<AdapterEntry>`, each `{ adapter_hash, receipt, cap }`. Hashes and receipt tokens must be unique, caps must be positive, and each receipt must be a native token distinct from `asset`. |
+
+### Timing and queue
+
+| Parameter | Meaning |
+|---|---|
+| `maturity` | Timestamp after which anyone may trigger wind-down. Mandatory. |
+| `junior_notice` | Minimum age of a junior withdrawal request before it can be paid (prior to wind-down). |
+| `admit_delay` | Minimum age of any withdrawal request before it can be paid (typically a few minutes). |
+| `max_validity_width` | Maximum validity-range width accepted on `Request`, `Fill`, `Deploy`, and `Recall`. |
+| `fill_batch` | Minimum number of payable queue entries that `Fill` or `Recall` must settle when that many are ready. At least `1`, sized from execution-budget benchmarks so a gainful `Recall` fits this many payouts. |
+
+### Operations and governance
+
+| Parameter | Meaning |
+|---|---|
+| `settings` | `None` (no admin) or `Some(settings NFT)`. |
+| `stake_pool` | Initial stake pool for the vault address. |
+| `operator` | Credential authorized to fill orders and deploy capital (superseded by Settings' `operator` when Settings is used). |
+| `max_deployed_entries` | Maximum number of adapters holding a position simultaneously; bounds the state datum size. |
+
+### Script wiring parameter
+
+| Parameter | Meaning |
+|---|---|
+| `seed` | One-shot `OutputReference` spent to mint the state NFT. |
+
+`seed` parameterizes `vault_state`, `stake_pool` parameterizes
+`vault_stake`, and `junior_bonus_bps` parameterizes `pro_rata_yield`.
+The remaining parameters form `VaultParams` (see *Script wiring*).
+
+`Create` validates `min_junior_bps` and `min_reserve_bps`, but cannot
+inspect `junior_bonus_bps` or the body of `yield_script` because
+`vault` knows the yield script only by hash. A misconfigured yield
+script that rejects every split (such as an out-of-range
+`junior_bonus_bps`) would cause every gainful `Recall` to fail and
+stall exits waiting on that recall. Off-chain vault verification must
+check that `yield_script` is `pro_rata_yield` applied to an in-range
+`junior_bonus_bps`; off-chain script derivation refuses anything else.
+
+Although the admin credential and `apply_delay` are parameters of the
+Settings script rather than `VaultParams`, the vault still pins them:
+`settings` names the Settings NFT whose policy ID is the Settings
+script hash, which commits to those parameters. A different admin or
+timelock produces a different NFT.
+
+Settings authorizes the admin via
+`contracts_library/authorization.is_authorized`: a key credential must
+sign the transaction, while a script credential (such as a native
+M-of-N multisig) must approve via a withdraw-0 withdrawal, requiring
+its stake credential to be registered.
+
+## Assets
+
+- **State NFT.** Policy `vault_state`, asset name `state`. Minted once
+  by spending `seed`. Marks the state UTxO and never leaves the vault
+  address. `vault_state` permits any burn because burning requires
+  spending the state UTxO, which only `Close` allows without
+  continuing it.
+- **Share tokens.** Policy `vault`, asset names `senior` and `junior`.
+  Fungible claims on each tranche.
+- **Queue root tokens.** Policy `vault`, asset name `root` followed by
+  a tranche byte (`0` for senior, `1` for junior). Minted at `Create`
+  to mark each queue's root UTxO.
+- **Queue node tokens.** Policy `vault`, asset name `node` followed by
+  the node's 28-byte key. At 32 bytes total, no node token name can
+  collide with a root or share name. Minted by `Request` and burned
+  when paid.
+- **Genesis marker.** Policy `vault`, asset name `genesis`. Minted at
+  `Create` into its own UTxO at the vault address with no datum and
+  the sponsor's lovelace. `Fill` reads it as a reference input to prove
+  the vault originated from `Create` (see *Script wiring*). It remains
+  unspent until `Close` burns it, so the reference never goes stale.
+- **Order tokens.** Policy `vault`, asset name `order`. Fungible; one
+  is minted per deposit order in `PlaceOrder` and burned in `Fill` or
+  `Cancel`.
+- **Settings NFT.** Issued by contracts-library; marks the Settings
+  UTxO read as a reference input.
+- **Receipt tokens.** External protocols' fungible position tokens,
+  held in the state UTxO.
+
+Every mint or burn under the `vault` policy is validated as a whole:
+the transaction must mint or burn the exact expected asset names and
+quantities, with nothing extra.
 
 ## Validators
 
-The `vault` script is the spend address and the policy for shares,
-queue tokens and order tokens, all under one hash. Its spend and mint
-handlers only require its withdraw handler to run (contracts-library
-`withdraw_zero`, aiken-design-patterns *Stake Validator*). The
-withdraw handler checks the shared guards and requires the action's
-**logic script** to run with redeemer
-`LogicCall { vault: own hash, action }`:
+The `vault` script serves as both the vault's spend address and the
+minting policy for shares, queue tokens, and order tokens under a
+single script hash. Its spend and mint handlers delegate all checks to
+its own withdraw handler via the withdraw-0 ("stake validator") pattern
+(`contracts_library/withdraw_zero`).
 
-| Logic script      | Actions                                   |
-|-------------------|-------------------------------------------|
-| `queue_logic`     | Request, Admit, Settle                    |
-| `order_logic`     | PlaceOrder, Fill, Cancel                  |
-| `lifecycle_logic` | Create, WindDown, Release, Close, Harvest |
-| `capital_logic`   | Deploy, Recall                            |
+The `vault` withdraw handler enforces two shared guards: only `Create`
+may mint the state NFT and only `Close` may burn it, and only `Harvest`
+and `Close` may withdraw from `vault_stake`. It also requires the
+action's **logic script** to run with redeemer
+`LogicCall { vault: own_hash, action }`:
 
-The rules are split into four scripts because one script holding all
-of them exceeds the ledger's 16,384-byte transaction size limit, so it
-could not be published. Binding the redeemer to `vault`'s hash and the
-action stops a logic run for another vault or action from counting. A
-logic run alone authorises nothing.
+| Logic script | Actions |
+|---|---|
+| `queue_logic` | `Request`, `Admit`, `Settle` |
+| `order_logic` | `PlaceOrder`, `Fill`, `Cancel` |
+| `lifecycle_logic` | `Create`, `WindDown`, `Release`, `Close`, `Harvest` |
+| `capital_logic` | `Deploy`, `Recall` |
 
-The shared guards: only Create mints the state NFT and only Close
-burns it; only Harvest and Close may withdraw from `vault_stake`.
+The transition rules are split across four logic scripts because a
+single combined script exceeds Cardano's 16,384-byte transaction size
+limit and could not be published on-chain. Binding `LogicCall` to both
+`vault`'s hash and the action prevents a logic execution for another
+vault or another action from being reused. Running a logic script on
+its own authorizes nothing.
 
-| Script / handler     | Kind       | Rule                                     |
-|----------------------|------------|------------------------------------------|
-| `vault` spend        | spend      | Own withdraw handler runs.               |
-| `vault` mint         | mint       | Own withdraw handler runs.               |
-| `vault` withdraw     | withdraw-0 | Guards; the action's logic script runs.  |
-| logic scripts        | withdraw-0 | The transitions below, by group.         |
-| `vault` publish      | publish    | `withdraw_zero.accept_registration`.     |
-| `vault_state`        | mint       | One-shot state NFT. See *Script wiring*. |
-| `vault_stake`        | stake      | Vault address stake credential. See *Staking*. |
-| `pro_rata_yield`     | withdraw-0 | Splits booked yield. See *Yield split*.  |
-| adapters             | withdraw-0 | Check a conversion is fair. See *Adapters*. |
-| Settings             | library    | Precompiled in `@contracts-library/meshjs`. |
+| Script / handler | Kind | Responsibility |
+|---|---|---|
+| `vault` spend | spend | Requires `vault` withdraw handler to run. |
+| `vault` mint | mint | Requires `vault` withdraw handler to run. |
+| `vault` withdraw | withdraw-0 | Enforces shared guards and invokes the action's logic script. |
+| logic scripts (×4) | withdraw-0 | Enforce per-action transition rules. |
+| `vault` publish | publish | `withdraw_zero.accept_registration`. |
+| `vault_state` | mint | One-shot state NFT policy (see *Script wiring*). |
+| `vault_stake` | stake | Vault address stake credential (see *Staking*). |
+| `pro_rata_yield` | withdraw-0 | Verifies yield splits (see *Yield split*). |
+| adapters | withdraw-0 | Verify protocol supply/redeem rates (see *Adapters*). |
+| Settings | library | Precompiled `settings_typed` from `@contracts-library/meshjs`. |
 
-Each transition requires an exact set of `vault` inputs, `vault`
-outputs and `vault`-policy mints, so nothing rides along unchecked.
-Script hashes are always fixed parameters, never read from a datum or
-redeemer.
+Every transition checks the exact set of `vault` inputs, `vault`
+outputs, and `vault`-policy mints so no extra UTxOs or tokens can ride
+along unchecked. Script hashes are always fixed parameters, never
+sourced from datums or redeemers.
 
-Scripts are used from reference UTxOs. Anyone can publish them again,
-so no party controls their availability.
+Because `settings_typed` only accepts a `current` value encoded as
+`Constr(0, [_])`, `VaultSettings` is wrapped in a single-field record
+on-chain.
 
-Every withdraw-0 script except `vault_stake` uses
+All scripts are referenced from reference UTxOs. Anyone can publish
+copies of them, so no single party controls script availability. Every
+withdraw-0 script except `vault_stake` uses
 `withdraw_zero.accept_registration` as its `publish` handler, which
-refuses deregistration, so those deposits are never refunded.
-Off-chain code registers them with the legacy certificate, which needs
-no witness.
+refuses deregistration (making those registration deposits permanent).
+Off-chain code registers them with legacy certificates that require no
+script witness.
 
 ### Script wiring
 
-Parameters are applied in this order, so no script needs a hash that
-depends on its own:
+Script parameters are applied in five stages so no script's hash
+depends on itself:
 
-1. `vault_state(seed)`. Mints the state NFT once, by spending `seed`,
-   into an output whose payment credential is a script whose withdraw
-   handler runs in the same transaction. Minted into a `vault` UTxO,
-   this forces `vault`'s Create checks. It does not prevent forgery on
-   its own: whoever spends `seed` can mint the NFT into a script of
-   their own and later send it to the vault address with any datum,
-   since creating an output runs no script. Such a state has no queue
-   roots, so deposits into it could never exit. Fill therefore
-   requires the genesis marker, which only Create mints.
-2. `vault_stake(state_policy, settings, stake_pool)`. Finds the vault
-   through the state NFT (see *Staking*).
-3. `pro_rata_yield(junior_bonus_bps)`. Its hash is the `yield_script`
-   parameter.
-4. `queue_logic`, `order_logic`, `lifecycle_logic`, `capital_logic`,
-   each `(params, state_policy, stake_script)`.
-5. `vault(state_policy, stake_script, logic)`, where `logic` holds the
-   four logic hashes. Create checks that the state output is at
-   exactly (`vault`, `vault_stake`).
+1. `vault_state(seed)` mints the state NFT once by spending `seed` into
+   an output whose payment credential is a script whose withdraw
+   handler runs in the same transaction. When minted into `vault`, this
+   forces `vault`'s `Create` rules. Because an attacker could spend
+   `seed` into a custom script and later send the NFT to `vault` with a
+   forged datum (leaving the vault without queue roots, trapping any
+   deposits), `Fill` requires the genesis marker UTxO, which only
+   `Create` can mint.
+2. `vault_stake(state_policy, settings, stake_pool)` locates the vault
+   via the state NFT (see *Staking*).
+3. `pro_rata_yield(junior_bonus_bps)` produces the `yield_script` hash.
+4. `queue_logic`, `order_logic`, `lifecycle_logic`, and `capital_logic`
+   are each applied to `(params, state_policy, stake_script)`.
+5. `vault(state_policy, stake_script, logic)` takes the four logic
+   script hashes. `Create` checks that the state output sits at exact
+   address `(vault, vault_stake)`.
 
-Scripts that `vault` names by hash (logic scripts, yield script,
-adapters) are applied before it, so they cannot take its hash as a
-parameter. They learn it from a redeemer the vault checks:
-`LogicCall`, `YieldSplit`, `AdapterCall`. The yield script and
-adapters can therefore serve many vaults.
+Scripts that `vault` references by hash (logic scripts, yield script,
+and adapters) are compiled before `vault`, so they cannot take `vault`'s
+hash as a parameter. Instead, they read it from a redeemer validated by
+`vault` (`LogicCall`, `YieldSplit`, `AdapterCall`). This also allows a
+single yield script or adapter instance to serve multiple vaults.
 
-`vault` cannot also be the address's stake credential: a non-empty
-reward account must be withdrawn in full (aiken-design-patterns
-README, *Governance validation*), so its withdraw-0 would fail once
-rewards accrue. Hence the separate `vault_stake`.
+`vault` itself cannot double as the vault address's stake credential:
+Cardano's ledger requires any non-empty reward account to be withdrawn
+in full (*Governance validation* in `aiken-design-patterns`), which
+would cause `vault`'s withdraw-0 checks to fail as soon as staking
+rewards accrue. Hence the separate `vault_stake` script.
 
-### Staking
+### State contention
 
-In an ADA vault, staking rewards on the reserve are vault yield. In
-other vaults only min-UTxO lovelace is staked; Harvest is refused and
-all rewards go to the sponsor at Close.
+All reserve funds and protocol receipts live in the single state UTxO.
+Every `Fill`, `Settle`, `Deploy`, and `Recall` spends it, so at most
+one of those transitions can land per block. Even so, no actor can
+monopolize the state UTxO to starve exits:
 
-`vault_stake` is the vault address's stake credential, so the reserve
-and queue UTxOs are staked. Its `publish` handler accepts only:
+- Deposits arrive as independent order UTxOs; only the operator turns
+  them into state spends via `Fill`, and every `Fill` also pays the
+  queue.
+- `Deploy` is rejected whenever any request is payable or waiting on a
+  `Recall`.
+- `Recall` must make concrete progress and also pays the queue.
+- `Harvest` requires positive rewards (roughly once per epoch);
+  `WindDown`, `Release`, and `Close` each execute once.
 
-- registration;
-- delegation to the configured pool (the Settings `stake_pool` if
-  there is a Settings instance, else the parameter);
-- vote delegation to the predefined *Always Abstain* option;
-- deregistration, only in a transaction that burns the state NFT
-  (Close).
+A keeper running `Settle` can conflict with a pending `Fill`, forcing
+the operator to rebuild it. That delays deposits, not exits.
 
-Its `withdraw` handler requires the state NFT to be spent in the same
-transaction, so the vault logic runs. The shared guards then allow
-the withdrawal only in Harvest, which books it as yield, and Close,
-which pays it to the sponsor. Otherwise anyone building a vault
-transaction could take the rewards.
+## Min-UTxO lovelace
 
-Create registers `vault_stake` and delegates it in one certificate,
-recording the deposit in `stake_deposit`, so the reserve is staked
-from the first deposit. Registration needs no witness, so someone may
-have registered `vault_stake` before Create (its hash is known in
-advance). Create then only delegates and records 0. That deposit is
-not the sponsor's: Close refuses to deregister in that case, so no one
-can take its refund. Registering the other withdraw-0 credentials
-early is likewise harmless.
+Min-UTxO lovelace belongs to the party that created each UTxO and is
+returned when that UTxO is spent. It is never counted as reserve or
+tranche value.
 
-Delegation can only target the configured pool, so letting anyone
-submit it is harmless. Changing the pool is a Settings change, so it
-is timelocked, and without an admin the pool is fixed for life. If the
-pool retires, rewards stop; principal is unaffected. Vote delegation
-is fixed to Always Abstain, so no one directs the vault's governance
-weight.
+| UTxO | Funded by | Returned |
+|---|---|---|
+| Vault state | Sponsor at `Create` | At `Close` |
+| Queue root | Sponsor at `Create` | At `Close` |
+| Genesis marker | Sponsor at `Create` | At `Close` |
+| Queue node | Requester at `Request` | With the payout |
+| Deposit order | Owner at `PlaceOrder` | With the shares, or at `Cancel` |
 
-`withdraw_zero.accept_registration` is not used here because this
-credential must also accept delegation and deregistration.
+Each UTxO records its `min_utxo` amount in its datum because Cardano's
+ledger minimum tracks the changeable `coinsPerUTxOByte` protocol
+parameter.
 
-ADA deployed to a protocol is staked under that protocol's
-credential.
+### State UTxO headroom
 
-### Adapters
+The state UTxO's `min_utxo` is fixed at `Create` and cannot be topped
+up later. If the state UTxO outgrew its `min_utxo`, draining the
+reserve could push the UTxO below the ledger minimum and block all
+transitions, including exits.
 
-An adapter is a withdraw-0 script for one protocol. It knows the NFT
-that authenticates the protocol's state. Its redeemer is
-`AdapterCall { vault, action }`:
+To prevent this, the state UTxO size is bounded:
 
-- `Supply { amount, receipts }` (Deploy): the receipts are worth at
-  least `amount` at the protocol's rate;
-- `Redeem { receipts, amount }` (Recall): `amount` is at least what
-  the receipts are worth.
+- `deployed` holds at most `max_deployed_entries` positions (enforced
+  by `Deploy`), receipts come solely from `adapters`, and all other
+  fields have fixed shapes. Sizing assumes integer values remain below
+  `2^64`.
+- `Create` funds `min_utxo` for the worst-case state UTxO plus an
+  optional creation-time margin (default `0`): `max_deployed_entries`
+  positions, each holding a receipt under its own policy with the
+  maximum allowed token name length, plus the vault asset. Because
+  validators cannot read protocol parameters, off-chain verification
+  checks this funding.
 
-The adapter reads the rate from the protocol's state as it was before
-the transaction. The protocol's own scripts check what they mint and
-pay; the adapter stops a transaction builder from skimming the
-vault's receipts or returned funds, for instance by supplying
-alongside the vault and keeping the difference.
+Two residual risks remain:
 
-The vault logic requires that redeemer under the adapter's
-withdrawal, with its own hash and the amounts its state change shows.
-A redeemer names one vault, so two vaults cannot share one adapter
-run.
+- A `coinsPerUTxOByte` increase exceeding the chosen margin.
+- Share counts growing far past `2^64` after deposits into a tranche
+  whose share price has collapsed to dust. Each additional datum byte
+  costs a few thousand lovelace, and initial slack absorbs small
+  overruns. Beyond that, in an ADA vault the payout that would drain
+  the reserve toward zero fails (stalling the final exits), while in a
+  non-ADA vault the `Fill` that enlarges the datum fails (halting
+  further deposits into that tranche).
 
-Deploy may use an adapter only if it is in the `adapters` parameter
-and, with Settings, in Settings `adapters` too. Recall needs only a
-position at it.
+### Queue UTxO top-up
 
-A protocol qualifies only if:
+Queue UTxOs need no upfront margin. Whenever `Admit` or `Settle`
+continues a root or node UTxO, the submitter may add lovelace to the
+output and raise its recorded `min_utxo` by the exact same amount:
 
-- positions are fungible receipt tokens whose value in `asset` can be
-  read from an NFT-authenticated state UTxO;
-- it accepts receipts held by a script;
-- deposits and withdrawals take effect in the transaction that makes
-  them;
-- the rate is set by the protocol's books, not a market, so no third
-  party's trade can move it. Otherwise an attacker could move the
-  rate, trigger a Recall at it and realise a loss for juniors. AMM
-  liquidity tokens fail this.
+- Only lovelace may be added (never shares or the vault asset), and the
+  value check stays exact against the new `min_utxo`.
+- The added lovelace belongs to the UTxO's owner: a node's owner
+  receives it at payout, and the sponsor receives a root's at `Close`.
+- Because the ledger validates the continued output with its updated
+  datum, the top-up also covers any extra bytes from encoding a larger
+  `min_utxo`.
 
-Lending pools qualify, as can yield vaults whose share price comes
-from their own books. Protocols whose orders are filled later by a
-batcher are out of scope for v1: they would need a "funds in flight"
-term in the accounting identity and a new stall mode (a batcher that
-never fills).
-
-**Test protocol.** `fake_lending` and `fake_adapter` meet these rules
-and exist for devnet and testnet only. A receipt is worth
-`claim / receipts`; the pool's admin can lower `claim` (a loss), take
-liquidity (a shortage), raise both (a gain) and mint receipts. Never
-allow-list them on mainnet.
+An increase in `coinsPerUTxOByte` cannot trap a node or freeze a queue,
+since anyone willing to pay the difference can continue it. Off-chain
+builders fund queue UTxOs at the exact ledger minimum.
 
 ## Transactions
 
-Every transaction that spends the state UTxO continues it at the
-exact vault address with the state NFT.
+Every transaction that spends the state UTxO must continue it at the
+exact vault address `(vault, vault_stake)` with the state NFT.
 
 ### Create
 
-- Spends `seed`. Mints the state NFT, both root tokens and the genesis
-  marker, and nothing else under the `vault` policy. Spends no `vault`
-  input.
+Initializes a new vault and its empty queues.
+
+**Caller:** Sponsor (anyone holding `seed`).
+
+**Rules:**
+- Spends `seed` and no `vault` input.
+- Mints the state NFT, both queue root tokens, and the genesis marker,
+  and nothing else under the `vault` policy.
 - `VaultParams` passes `params_are_valid`.
-- Exactly four `vault` outputs, in order: the state, the senior root,
-  the junior root and the genesis UTxO, each at the exact vault
-  address with no reference script. Both roots start with
-  `next = queue_end`. The genesis UTxO holds only the marker and
-  lovelace, with no datum.
-- The sponsor's commitment `c >= 0` is booked but not minted:
-  `junior_shares = junior_value = sponsor_locked = c`. The state UTxO
-  holds `c` of `asset` plus `min_utxo` lovelace.
-- Senior starts empty, `deployed` empty, `wound_down` false.
-- `sponsor` passes the same address check as a Request owner.
-- One certificate stakes the vault: it either registers `vault_stake`
-  and delegates it to the pool and Always Abstain, with
-  `stake_deposit > 0`, or, if `vault_stake` is already registered,
-  only delegates, with `stake_deposit = 0`.
+- Produces exactly four `vault` outputs, in order: the state UTxO, the
+  senior root, the junior root, and the genesis marker UTxO. Each sits
+  at the exact vault address with no reference script.
+- Both roots start with `next = queue_end`. The genesis UTxO holds only
+  the genesis marker and lovelace, with no datum.
+- Books the sponsor's initial junior commitment `c >= 0` without
+  minting shares: `junior_shares = junior_value = sponsor_locked = c`.
+  The state UTxO holds `c` of `asset` plus `min_utxo` lovelace.
+- Starts with senior empty (`0` shares and value), `deployed` empty,
+  and `wound_down = false`.
+- `sponsor` passes the same address validity check as a `Request`
+  owner.
+- Includes one staking certificate: either registers `vault_stake` and
+  delegates it to `stake_pool` and *Always Abstain* with
+  `stake_deposit > 0`, or (if `vault_stake` is already registered) only
+  delegates it with `stake_deposit = 0`.
+
+### PlaceOrder
+
+Locks a deposit in an order UTxO for the operator to fill.
+
+**Caller:** Anyone.
+
+**Rules:**
+- Spends no `vault` input and mints exactly one order token.
+- Produces one order UTxO at the exact vault address with no reference
+  script and an inline datum
+  `DepositOrder { owner, tranche, min_utxo, expires_at }`.
+- Order value is exactly the order token, `min_utxo > 0` lovelace, and
+  `amount > 0` of `asset` (in an ADA vault, `amount` is the lovelace
+  above `min_utxo`).
+- `owner` passes the `Request` owner address check and receives either
+  the minted shares or the refund.
+
+### Fill
+
+Converts deposit orders into tranche shares and settles due queue
+entries.
+
+**Caller:** Operator (via `authorization.is_authorized` against
+Settings' `operator`, or the `operator` parameter without Settings).
+
+**Rules:**
+- Refused if `deposits_paused` or Settings `wind_down` is set, if
+  `wound_down` is true, or unless the validity range ends before
+  `maturity`.
+- Validity range width is at most `max_validity_width`.
+- Reads the genesis marker as a reference input (see *Script wiring*).
+- Spends the state UTxO, at least one order UTxO, and (when paying the
+  queue) one tranche root plus the paid nodes.
+- Every spent order must be unexpired: the validity range ends before
+  its `expires_at`.
+- Prices orders sequentially in ledger input order, each against the
+  tranche balances left by the previous one:
+  `shares = floor(amount * shares_T / value_T)`, which must be
+  positive. A tranche with zero shares and zero value mints 1:1; a
+  tranche where exactly one of the two is zero has no price and rejects
+  the order.
+- On the resulting balances, settles the withdrawal queue using
+  `Settle`'s rules: `fill_batch` entries of a single tranche, or fewer
+  only when the list ends or the next entry is not payable. Non-payable
+  status must be proved with reference inputs:
+  - when paying nothing: the senior root and its head (if any), or an
+    empty senior root together with the junior root and its head (if
+    any);
+  - when stopping early: the next node in the paid tranche.
+- Refused if the queue head is unpaid solely because the reserve is too
+  small, allowing a `Recall` to run first.
+- Produces outputs in order: the state UTxO, the paid tranche's root
+  (when paying), one payout per paid entry, then one share output per
+  filled order in input order. Each share output goes to the order's
+  exact `owner` with no datum or reference script, holding the exact
+  minted shares and at least the order's `min_utxo` lovelace.
+- Mints the exact shares, burns one order token per filled order, and
+  burns the paid shares and node tokens.
+- If any senior shares are minted or any junior entries are paid, the
+  final state must satisfy `min_junior_bps`.
+
+**Notes:**
+- The operator chooses which orders to include, while ledger input
+  sorting fixes their pricing order.
+- Requiring `Fill` to settle the queue prevents the operator from
+  crowding out `Settle`. Bounding the validity range prevents an
+  artificially early lower bound from making ready queue heads appear
+  too young to pay.
+- Because an illiquid protocol stops `Fill` when a head cannot be
+  covered from the reserve, liquidity shortages automatically pause new
+  deposits.
+- Because the operator decides when to run `Fill` and can also submit
+  `Harvest`, it can time its own deposits around yield realization
+  better than outside users (see *Yield split*). This is a trusted
+  operator capability; exits do not depend on it.
+
+### Cancel
+
+Returns an unfilled deposit order to its owner.
+
+**Caller:** The order's owner (payment credential via
+`authorization.is_authorized`), or anyone once the validity range
+starts at or after `expires_at`.
+
+**Rules:**
+- Spends exactly one order UTxO and no other `vault` input; reads no
+  vault state.
+- Burns the order token.
+- Produces no `vault` output. Pays the order's exact value minus the
+  order token to `owner` with no reference script and an inline datum
+  holding the order's `OutputReference`.
+
+**Notes:**
+- Tagging the refund output with the order's outref prevents a single
+  output from satisfying simultaneous cancels of two equal orders
+  across different vaults. A script `owner` must accept that datum.
+- Permissionless post-expiry cancel ensures an order is always
+  recoverable, even for a script owner that cannot sign.
+- Because `Cancel` reads no state, it works while paused, after
+  wind-down, and after `Close`.
 
 ### Request
 
-Asks to withdraw from tranche T.
+Creates an unlinked withdrawal request node for tranche `T`.
 
-- Spends no `vault` input and reads nothing, so no other transaction
-  can block or invalidate it.
-- Redeemer `Request { tranche, seed }`. The transaction spends `seed`,
-  from which the node's key is derived (see *Queue*). Mints exactly
-  the node token.
-- Exactly one `vault` output: a new unlinked node of T at the exact
-  vault address, with no reference script and
-  `next = queue_unlinked`.
-- The owner must be an address a payout can reach, or the queue would
-  block for good:
-  - payment and stake credential hashes are 28 bytes, and the stake
-    part is absent or inline, not a pointer; otherwise the payout
-    fails at the ledger;
-  - the payment credential is not `vault`; such a payout would be a
-    second vault output, which Settle rejects.
-- The node holds at least one share. There is no minimum beyond that;
-  spam is bounded by cost (see *Queue ordering*).
-- `inserted_at` is the upper bound of the validity range, whose width
-  is at most `max_validity_width`. The upper bound is never earlier
-  than the real time, so an entry cannot be backdated
-  (aiken-design-patterns *Validity Range Normalization*).
+**Caller:** Anyone holding tranche `T` shares.
+
+**Rules:**
+- Spends no `vault` input and reads nothing.
+- Redeemer is `Request { tranche, seed }`. Spends `seed` to derive the
+  node's unique key (see *Queue*).
+- Mints the exact node token.
+- Produces one `vault` output: an unlinked node of tranche `T` at the
+  exact vault address with no reference script, `next = queue_unlinked`,
+  and at least one share of tranche `T`.
+- `inserted_at` equals the validity range's upper bound, and the
+  validity range width is at most `max_validity_width`.
+- The owner address must be payable so it cannot permanently jam the
+  queue:
+  - payment and stake credential hashes are 28 bytes;
+  - the stake credential is absent or inline (not a pointer);
+  - the payment credential is not `vault` (otherwise payout would
+    create a second vault output, which `Settle` rejects).
+
+**Notes:**
+- Using the validity upper bound ensures `inserted_at` is never earlier
+  than real time, preventing backdating (*Validity Range Normalization*
+  in `aiken-design-patterns`).
+- There is no minimum share amount beyond 1 share (see *Queue
+  ordering* for spam bounds).
 - Requests cannot be cancelled in v1.
 
 ### Admit
 
-Permissionless. Links a run of unlinked nodes into T's list after one
-**anchor**: T's root, or a linked node of T.
+Splices a sorted run of unlinked nodes into tranche `T`'s queue after
+an existing anchor.
 
-- Spends the anchor A and `k >= 1` unlinked nodes of T, each holding
-  its token. No other `vault` input; reads nothing.
-- A is the one input whose link is not `queue_unlinked`. An unlinked
-  node cannot anchor: the run would be unreachable from the root.
-- Positions increase strictly:
-  `pos(A) < pos(n1) < ... < pos(nk) < A.next`. The root sorts first
-  and `queue_end` last.
-- Outputs, in order: A, then `n1 .. nk`. Each is matched to its input
-  by token, since the ledger sorts inputs, and continues with the same
-  address and value, changing only its link and, optionally, a
-  top-up. Each link written holds the exact position it points to:
-  - A's new link is the position of `n1`;
-  - each `n_i` links to `n_(i+1)`;
-  - `nk` takes A's old link.
+**Caller:** Anyone.
 
-  An inexact link would let a later Admit insert out of order.
-- No other `vault` output. No mint or burn.
+**Rules:**
 - Allowed in any vault state.
-- The batch limit `k` comes from execution-budget benchmarks.
+- Spends one **anchor** `A` (tranche `T`'s root or a linked node of
+  `T`, identified as the sole input with `next != queue_unlinked`) and
+  `k >= 1` unlinked nodes of `T`, each carrying its token. Spends no
+  other `vault` input and reads nothing.
+- Positions must increase strictly:
+  `pos(A) < pos(n1) < ... < pos(nk) < A.next` (with the root sorting
+  first and `queue_end` sorting last).
+- Produces `vault` outputs in order: `A`, then `n1 .. nk`, with no
+  other `vault` outputs and no mint or burn. Each output matches its
+  input by token (since the ledger sorts inputs) and continues at the
+  same address and value, changing only `next` and an optional lovelace
+  top-up (see *Queue UTxO top-up*).
+- Writes exact position links: `A.next = pos(n1)`,
+  `n_i.next = pos(n_{i+1})`, and `nk.next = old A.next`.
 
-Create starts each list empty, Admit splices a sorted run after a
-reachable anchor, and payouts remove a prefix. So every linked node is
-reachable from its root, which Settle relies on.
+**Notes:**
+- Rejecting unlinked anchors keeps every linked node reachable from its
+  root, an invariant `Settle` relies on.
+- Exact links are required so a later `Admit` cannot splice a node out
+  of order.
+- The maximum batch size `k` is set from execution-budget benchmarks.
 
 ### Settle
 
-Permissionless. Pays the first `k >= 1` nodes of tranche T.
+Pays the first `k >= 1` linked nodes in tranche `T`'s queue from the
+reserve.
 
-- Redeemer `Settle { tranche }`. Junior nodes are paid only while the
-  senior queue is empty, shown by the senior root as a reference input
-  with `next = queue_end`.
-- Spends the state UTxO, T's root and exactly the `k` nodes reached by
-  following links from the root; no other `vault` input. Each link
-  must hold the exact position of the node it reaches.
+**Caller:** Anyone.
+
+**Rules:**
+- Redeemer is `Settle { tranche }`. Paying junior nodes requires the
+  senior queue to be empty, proved by referencing the senior root with
+  `next = queue_end`.
+- Spends the state UTxO, tranche `T`'s root, and the exact `k` nodes
+  reached by following links from the root (verifying each link matches
+  the reached node's exact position), with no other `vault` input.
 - Each paid node is at least `admit_delay` old: the validity range's
   lower bound is at least `inserted_at + admit_delay`.
-- Before wind-down, a junior node is payable only once that lower
-  bound is at least `inserted_at + junior_notice`. A junior still in
-  its notice period holds up the juniors behind it. Since
-  `inserted_at` is the Request's upper bound, a junior waits at least
-  until then even with `junior_notice = 0`.
-- Before wind-down, a junior payout must leave
-  `junior_value * 10_000 >= min_junior_bps * total`; otherwise juniors
-  wait. Paying juniors only lowers junior's share, so checking the
-  final state covers the whole batch.
-- Entries are priced in order, each at the price left by the ones
-  before it: `amount = floor(shares * value_T / shares_T)`. Payouts
-  come from the reserve only.
-- Outputs are positional: `outputs[0]` is the state, `outputs[1]` the
-  root, `outputs[2 + i]` pays the i-th node, so one output cannot pay
-  two entries. Each payout goes to the entry's exact owner, with no
-  datum or reference script, and holds `amount` of `asset` plus the
-  entry's `min_utxo` lovelace: tokens exactly, lovelace at least. The
-  settler may add lovelace, so a min-UTxO rise cannot make a payout
-  (mostly min-UTxO for a one-share entry) unpayable.
-- The root continues with the same address and value, its link set to
-  the last paid node's `next`, plus an optional top-up.
-- Burns exactly the paid shares and node tokens.
-- Each entry is paid in full or not at all. If the reserve cannot
-  cover the head, settlement stops there until a Recall funds it.
-  Partial payment would need a continuing node output and the checks
-  that go with it, so v1 leaves it out; the cost is that one large
-  entry holds up everyone behind it.
-- The batch limit `k` comes from execution-budget benchmarks.
+- Before wind-down, each paid junior node must also satisfy:
+  - validity lower bound is at least `inserted_at + junior_notice`;
+  - the final state satisfies
+    `junior_value * 10_000 >= min_junior_bps * total`.
+- Prices entries sequentially, each at the balances left by the
+  previous entry: `amount = floor(shares * value_T / shares_T)`.
+  Payouts draw from the reserve only.
+- Outputs are positional: `outputs[0]` is the state UTxO, `outputs[1]`
+  is the continued root, and `outputs[2 + i]` pays the `i`-th node.
+- Each payout goes to the entry's exact `owner` with no datum or
+  reference script, holding exact `amount` of `asset` and at least the
+  entry's `min_utxo` lovelace.
+- The root continues at the same address and value (plus an optional
+  top-up), with `next` set to the last paid node's `next`.
+- Burns the exact paid shares and node tokens.
 
-### PlaceOrder
-
-Anyone. Locks a deposit for the operator to fill.
-
-- Creates one order UTxO at the exact vault address, with no reference
-  script and an inline `DepositOrder { owner, tranche, min_utxo,
-  expires_at }`. Its value is exactly the order token, `min_utxo > 0`
-  lovelace and `amount > 0` of `asset` (in an ADA vault, `amount` is
-  the lovelace above `min_utxo`).
-- Mints exactly one order token; spends no `vault` input, so vault
-  traffic cannot block it.
-- `owner` passes the Request owner address check. It receives the
-  shares, or the refund.
-
-### Fill
-
-Operator only. Turns orders into shares, and pays the queue.
-
-- Authorised by the operator through `authorization.is_authorized`:
-  Settings' `operator`, or the parameter without Settings.
-- Refused when Settings has `deposits_paused` or `wind_down` set, when
-  `wound_down`, or unless the validity range ends before `maturity`.
-- Spends the state UTxO and at least one order, plus, when paying, one
-  root and the nodes it pays. Reads the genesis marker (see *Script
-  wiring*).
-- Each order is unexpired: the validity range ends before its
-  `expires_at`.
-- Orders are priced in ledger input order, each at the book left by
-  the ones before it: `floor(amount * shares_T / value_T)` shares,
-  which must be positive. A tranche with zero shares and zero value
-  mints 1:1; one with exactly one of them zero has no price and
-  rejects the order. The operator picks which orders go in, not their
-  order.
-- Then, on the resulting book, Fill must pay the queue by Settle's
-  rules: `fill_batch` entries of one tranche, or fewer only when the
-  next entry is not payable or the list ends. "Not payable" is shown
-  with reference inputs:
-  - paying nothing: the senior root and its head, if any; or, with
-    the senior queue empty, the junior root and its head, if any;
-  - stopping early: the next node of the tranche.
-
-  Since the operator is the only one who can repeat Fill at will,
-  this keeps Fill from crowding out Settle.
-- If the head is unpaid only because the reserve cannot cover it,
-  Fill is refused so a Recall can land. A protocol without liquidity
-  therefore stops deposits too.
-- The validity range is at most `max_validity_width` wide. An early
-  lower bound would make heads look too young to pay, so this bounds
-  how long the operator can delay a payable entry.
-- Outputs, in order: the state, the root (when paying), one payout per
-  paid entry, then one share output per order in input order. Each
-  share output goes to the order's exact `owner`, with no datum or
-  reference script, holding exactly the minted shares and at least the
-  order's `min_utxo` lovelace.
-- Mints exactly the shares, burns one order token per order, plus the
-  payouts' burns.
-- If senior shares are minted or juniors paid, the final state keeps
-  the junior floor.
-- The operator picks when to Fill and can run Harvest itself, so it
-  can time its own deposits around a yield booking better than others
-  (see *Yield capture*). This is trust in the operator; exits do not
-  depend on it.
-
-### Cancel
-
-The owner, or anyone after expiry. Returns an unfilled order.
-
-- Spends exactly one order and pays its exact value, less the order
-  token, to `owner`, with no reference script and an inline datum
-  holding the order's outref. Burns the order token. No other `vault`
-  input or output.
-- The datum stops one refund from satisfying the Cancels of two equal
-  orders at different vaults, which would let the submitter keep the
-  second deposit. A script `owner` must accept it.
-- Authorised by the owner's payment credential, or by anyone once the
-  validity range starts at or after `expires_at`, so an order is
-  always returned, even to a script owner that cannot sign.
-- Reads no state, so it works while paused, after wind-down and after
-  Close.
+**Notes:**
+- Because paying juniors can only lower junior's ratio, checking
+  `min_junior_bps` on the final state covers the whole batch.
+- Before wind-down, a junior head still inside its notice period holds
+  up junior entries behind it. Because `inserted_at` is the `Request`
+  upper bound, a junior waits at least until that time even when
+  `junior_notice = 0`.
+- Positional outputs prevent one output from satisfying two entries.
+  Allowing the settler to add lovelace to a payout prevents a
+  min-UTxO increase from making tiny payouts unpayable.
+- Entries are paid in full or not at all; if the reserve cannot cover
+  the head, settlement stops until a `Recall` replenishes the reserve.
+  Partial payment is omitted in v1 to avoid continuing-node complexity,
+  at the cost of letting one large head block entries behind it.
+- The maximum batch size `k` is set from execution-budget benchmarks.
 
 ### Deploy
 
-Operator only, authorised as Fill.
+Moves reserve capital into an allow-listed adapter's protocol in
+exchange for receipt tokens.
 
-- Refused unless deposits are open: not paused, not wound down, before
-  `maturity`, and no Settings `wind_down`.
-- Refused while any request is payable or waiting on a Recall, shown
-  as in Fill.
-- Moves `amount` of reserve into a usable adapter's protocol for
-  receipts (see *Adapters*). The position's principal grows by
-  `amount` and its receipts by those received; nothing else changes.
-- The position's principal stays within the adapter's cap: the
-  parameter's, or the lower of the parameter's and Settings'.
-- `deployed` holds at most `max_deployed_entries` entries.
-- Afterwards `reserve * 10_000 >= min_reserve_bps * total`.
-- The validity range is at most `max_validity_width` wide.
+**Caller:** Operator (authorized as in `Fill`).
+
+**Rules:**
+- Requires deposits to be open: not paused, not wound down, validity
+  range ends before `maturity`, and Settings `wind_down` is false.
+- Validity range width is at most `max_validity_width`.
+- Refused while any withdrawal request is payable or waiting on a
+  `Recall`, proved with reference inputs as in `Fill`.
+- Uses an adapter listed in the `adapters` parameter (and in Settings
+  `adapters`, when Settings is configured) and invokes its `Supply`
+  action (see *Adapters*).
+- Adds `amount` to the position's principal and the returned receipts
+  to its receipt balance; leaves all other state fields unchanged.
+- Keeps the position's principal within the effective cap (the
+  parameter cap, or the lower of the parameter and Settings caps).
+- Keeps the number of entries in `deployed` at or below
+  `max_deployed_entries`.
+- Leaves the reserve above its floor:
+  `reserve * 10_000 >= min_reserve_bps * total`.
 
 ### Recall
 
-Permissionless. Redeems `r` of a position's `R` receipts back into
-the reserve, then pays the queue.
+Redeems `r` of a deployed position's `R` receipts back into the reserve
+and settles due queue entries.
 
-- Allowed when the vault is wound down, when the reserve is below its
-  floor, or when the queue head (senior, or junior if the senior queue
-  is empty) needs more than the reserve holds.
-- Allowed for any adapter with a position, including one removed from
-  Settings. Reads no Settings. Positions can be recalled in any order,
-  so a protocol without liquidity never blocks one that has it.
-- Must make progress: it redeems the whole position, pays at least one
-  entry, or restores a broken reserve floor. Otherwise redeeming one
-  receipt per block could hold the state UTxO.
-- Retires `floor(principal * r / R)` of principal, or all of it when
-  `r = R`. The amount returned minus that is a gain, split by the
-  yield script, or a loss, charged to junior first, then senior.
-- Then pays the queue on the new book as Fill does. An entry the
-  reserve still cannot cover counts as not payable: the vault is
-  stalled, order is kept, and payments resume when the protocol has
-  liquidity.
-- Outputs, in order: the state, the paid tranche's root (when
-  paying), one payout per paid entry.
-- The validity range is at most `max_validity_width` wide.
+**Caller:** Anyone.
 
-Known limits in v1:
+**Rules:**
+- Allowed when the vault is wound down, when the reserve is below
+  `min_reserve_bps`, or when the queue head (senior, or junior if the
+  senior queue is empty) requires more than the current reserve.
+- Validity range width is at most `max_validity_width`.
+- May target any adapter currently in `deployed`, even one removed from
+  Settings, in any order. Reads no Settings. Invokes the adapter's
+  `Redeem` action (see *Adapters*).
+- Must make progress: either redeems the entire position (`r = R`),
+  pays at least one queue entry, or restores a broken reserve floor.
+- Retires `floor(principal * r / R)` of principal (or the full
+  principal when `r = R`). If the returned amount exceeds retired
+  principal, the gain is split via the yield script; if it falls short,
+  the loss is deducted from `junior_value` first, then `senior_value`.
+- After updating tranche balances, pays the queue by `Fill`'s rules.
+  Unlike `Fill`, an entry the reserve still cannot cover counts as not
+  payable.
+- Produces outputs in order: the state UTxO, the paid tranche's root
+  (when paying), and one payout per paid entry.
 
-- A Recall that cures nothing is refused even when the protocol cannot
-  pay more. If liquidity arrives only in amounts smaller than the
-  head's shortfall, and others take it first, exits wait.
-- A Recall may redeem more than the shortfall. That costs yield and
-  realises losses earlier; the operator can deploy again.
-- Whoever triggers a Recall chooses, within these rules, when a loss
-  is realised. Juniors cannot avoid that timing.
+**Notes:**
+- Allowing recalls in any order keeps an illiquid protocol from
+  blocking recalls from liquid ones.
+- Requiring progress prevents someone from redeeming one receipt per
+  block to hog the state UTxO.
+- If the reserve still cannot cover the queue head after a recall, the
+  vault stalls while preserving queue order and resumes once protocol
+  liquidity returns.
+- Known v1 limits:
+  - A recall that neither empties the position, restores the reserve
+    floor, nor pays an entry is rejected even if the protocol has no
+    more liquidity available. If liquidity trickles in below the head's
+    shortfall and outside users claim it first, exits wait.
+  - A recall may redeem more than the immediate shortfall, forfeiting
+    yield or realizing losses earlier; the operator can redeploy excess
+    reserve.
+  - Whoever triggers a recall chooses when a loss is realized within
+    these rules; juniors cannot avoid that timing.
 
 ### Harvest
 
-Permissionless; ADA vaults only.
+Credits accrued `vault_stake` rewards to the tranches.
 
-- Spends the state UTxO; its only `vault` output is the state.
-- Withdraws the full reward balance `R > 0` of `vault_stake`; the
-  ledger allows nothing less.
-- Only `senior_value` and `junior_value` change. Neither falls, and
-  together they grow by exactly `R`.
-- The yield script must run and decides the split. A tranche with no
-  shares gets nothing; with no shares in either, Harvest is refused
-  and the rewards wait.
-- No mint, no Settings read.
+**Caller:** Anyone (ADA vaults only).
 
-Rewards arrive about two epochs after they are earned, so a late
-depositor shares in some earlier rewards. Keepers harvest every epoch
-to keep that small.
+**Rules:**
+- Spends the state UTxO and produces it as the sole `vault` output.
+- Withdraws the full reward balance `R > 0` from `vault_stake` (Cardano
+  requires full withdrawal).
+- Changes only `senior_value` and `junior_value`: neither decreases,
+  and their sum increases by `R`.
+- Runs the yield script to determine the split. A tranche with no
+  shares receives nothing; if neither tranche has shares, `Harvest` is
+  refused and the rewards wait.
+- Performs no mint or burn and reads no Settings.
 
-### Yield split
-
-`pro_rata_yield(junior_bonus_bps)` checks one split. Its redeemer,
-`YieldSplit`, holds the book before booking, the amount `y` and
-senior's part. The vault requires its own book and `y` there, so the
-script needs no access to the state, and payouts in the same Recall
-cannot disturb it.
-
-Weights are the tranche values before booking; a tranche with no
-shares weighs 0; if both weigh 0, share counts are used.
-
-- Senior's pro-rata part is
-  `p = floor(y * w_senior / (w_senior + w_junior))`.
-- If junior has shares, `floor(p * junior_bonus_bps / 10_000)` of `p`
-  moves to junior.
-- Junior gets the rest, so rounding favours junior and the parts add
-  up to `y`.
-
-The vault itself checks only that neither part is negative and that a
-tranche with no shares gets nothing. A different split is a different
-script, and so a new vault.
-
-**Yield capture.** Yield raises the share price only when booked, at
-Harvest or a gainful Recall, and payouts are priced when paid. A
-depositor can buy in just before a booking, request after it and be
-paid at the higher price once `admit_delay` passes, taking
-`D / (V + D)` of the tranche's part of that yield. This is bounded by
-the junior floor (senior deposits) and `junior_notice` (junior
-deposits), impossible while deposits are closed, and each harvest is
-one epoch of rewards. Accepted for v1; alternatives are in
-[`future-work.md`](future-work.md).
+**Notes:** Staking rewards arrive roughly two epochs after they are
+earned, so late depositors share in some prior-epoch rewards. Keepers
+harvest every epoch to keep that dilution small.
 
 ### Wind-down
 
-**WindDown.** Permissionless. Sets `wound_down`, permanently. Allowed
-once the validity range lies entirely after `maturity`, or while
-Settings has `wind_down` set. The maturity path reads no Settings, so
-Settings `Close` cannot block it. Only `wound_down` changes, and it
-must not already be set.
+Once wind-down begins, new deposits and deployments stop permanently.
+Keepers recall all deployed positions, release any sponsor lock, settle
+all remaining senior and junior requests (without the junior floor or
+notice period), and close the vault.
 
-After wind-down, deposits are closed, keepers recall every position,
-and the queue drains seniors then juniors, with no junior floor or
-notice period.
+#### WindDown
 
-**Release.** Permissionless. Allowed once wound down with `deployed`
-empty and `sponsor_locked > 0`: no further loss is possible, so the
-lock protects no one.
+Permanently switches the vault into wind-down mode.
 
-- Mints exactly `sponsor_locked` junior shares and sets
-  `sponsor_locked = 0`. Nothing else changes, since `junior_shares`
-  already counts the lock.
-- Outputs, in order: the state, then the shares to `sponsor`, exactly
-  those tokens and no datum.
+**Caller:** Anyone.
 
-The sponsor then exits through the queue like any junior. Paying the
-sponsor directly would let them jump ahead of waiting seniors.
+**Rules:**
+- Allowed once the validity range lies entirely after `maturity`
+  (reading no Settings), or while Settings has `wind_down` set.
+- Requires `wound_down` to be `false`, sets it to `true`, and changes
+  no other field.
 
-**Close.** Permissionless. Allowed only once wound down with the whole
-book at zero: shares and values of both tranches, `sponsor_locked`
-and `deployed`. Empty queues are not enough, since shares held in
-wallets and unlinked requests are still claims.
+**Notes:** Because the maturity path does not read Settings, closing
+Settings cannot prevent wind-down.
 
-- Spends exactly the state, both roots (each with `next = queue_end`)
-  and the genesis UTxO. No `vault` output.
-- Burns exactly the state NFT, both root tokens and the genesis
-  marker.
-- Withdraws `vault_stake`'s remaining rewards `R`, possibly 0. The
-  withdrawal is required, so no one can close and strand them.
+#### Release
+
+Mints the sponsor's locked junior shares once all external risk is
+gone.
+
+**Caller:** Anyone.
+
+**Rules:**
+- Allowed only when `wound_down` is true, `deployed` is empty, and
+  `sponsor_locked > 0`.
+- Mints `sponsor_locked` junior shares and sets `sponsor_locked = 0`.
+  No other state field changes (`junior_shares` already includes the
+  locked amount).
+- Produces outputs in order: the state UTxO, then an output sending the
+  exact minted shares to `sponsor` with no datum.
+
+**Notes:** Once `deployed` is empty, no further loss can occur, so the
+lock is no longer needed. The sponsor exits through the withdrawal
+queue like any other junior depositor rather than jumping ahead of
+waiting seniors.
+
+#### Close
+
+Tears down an empty, wound-down vault and returns the sponsor's
+deposits.
+
+**Caller:** Anyone.
+
+**Rules:**
+- Allowed only when `wound_down` is true and every balance is zero:
+  `senior_shares`, `junior_shares`, `senior_value`, `junior_value`,
+  `sponsor_locked`, and `deployed`.
+- Spends the state UTxO, both queue roots (each with
+  `next = queue_end`), and the genesis marker UTxO. Produces no `vault`
+  output.
+- Burns the state NFT, both root tokens, and the genesis marker.
+- Withdraws the remaining reward balance `R` (possibly `0`) from
+  `vault_stake`.
 - Deregisters `vault_stake` if and only if `stake_deposit > 0`.
-- `outputs[0]` pays `sponsor` at least the lovelace of the spent
-  `vault` inputs plus `R` plus `stake_deposit`, with no tokens and an
-  inline datum holding the state policy. The datum stops one output
-  from satisfying the Close of two vaults with the same sponsor. A
-  script `sponsor` must accept it.
+- `outputs[0]` pays `sponsor` at least the sum of lovelace from the
+  spent `vault` inputs plus `R` plus `stake_deposit`, with no native
+  tokens and an inline datum holding the state policy ID.
 
-If a holder never redeems, the vault never closes and the sponsor's
-few ADA in the state, roots and genesis UTxO stay locked. The
-holder's claim stays redeemable; no holder's funds are at risk.
-
-## Junior exits
-
-Shares are fungible, so the vault cannot tell when a share was
-deposited, and a per-deposit lock-up cannot be enforced. Instead, v1
-has:
-
-- a notice period: a junior entry is paid no earlier than
-  `junior_notice` after its Request;
-- the `min_junior_bps` floor, which no junior payout may break.
-
-A junior who sees a loss coming therefore cannot leave at once. If
-the loss is realised within `junior_notice`, the junior still bears
-it. Losses count only when realised, so this protects seniors only
-from losses realised within the notice period.
-
-Requests cannot be cancelled, so a junior cannot queue early and hold
-a running notice period as a free option.
+**Notes:**
+- Empty queues alone are not enough to close: shares still sitting in
+  wallets or unlinked requests remain valid claims.
+- Requiring the `vault_stake` withdrawal prevents closing the vault
+  with stranded rewards.
+- Tagging `outputs[0]` with the state policy ID prevents one output
+  from satisfying simultaneous `Close` transactions for two vaults
+  sharing a sponsor. A script `sponsor` must accept that datum.
+- If any shareholder never redeems, the vault never closes and the
+  sponsor's min-UTxO ADA stays locked, while the shareholder's claim
+  remains redeemable indefinitely.
 
 ## Invariants
 
 1. **Conservation.** The accounting identity holds after every
-   transaction, counting reward withdrawals as inflow.
-2. **Authenticated state.** Exactly one state UTxO, holding the state
-   NFT, at the exact vault address.
-3. **Order.** Among linked entries:
+   transaction, counting reward withdrawals as inflows.
+2. **Authenticated state.** Exactly one state UTxO exists, carrying the
+   state NFT at the exact vault address.
+3. **Queue order.** Among linked entries:
    - a senior entry is paid only after every earlier senior entry;
-   - a junior entry is paid only while the senior queue is empty, and
+   - a junior entry is paid only while the senior queue is empty and
      after every earlier junior entry;
    - every paid entry is at least `admit_delay` old.
 
-   An entry left unlinked longer than `admit_delay` can be overtaken.
-4. **Exact payout.** Each entry pays its owner exactly once and burns
-   exactly its shares.
-5. **Loss order.** Losses reduce `junior_value` to zero before
+   Entries left unlinked longer than `admit_delay` can be overtaken.
+4. **Exact payout.** Each queue entry pays its owner exactly once and
+   burns its exact shares.
+5. **Loss order.** Losses reduce `junior_value` to zero before touching
    `senior_value`.
-6. **Junior floor.** No senior deposit or junior payout breaks
-   `min_junior_bps`, except after wind-down.
-7. **Admin bound.** Nothing the admin alone authorises changes values,
-   shares or `deployed`, and no setting sends funds outside the
-   `adapters` parameter or above its caps.
-8. **Exits never paused.** Request, Admit, Settle, Recall, Harvest and
-   Cancel neither read `deposits_paused` nor require the Settings
-   reference input. No actor can keep Settle from the state UTxO.
-9. **Capped deployment.** Each adapter's cap and `min_reserve_bps`
-   hold after every Deploy.
+6. **Junior floor.** Before wind-down, no senior deposit or junior
+   payout violates `min_junior_bps`.
+7. **Admin bound.** Nothing authorized solely by the admin modifies
+   tranche values, shares, or `deployed`, nor directs funds outside the
+   immutable `adapters` allow-list or above its caps.
+8. **Exits never paused.** `Request`, `Admit`, `Settle`, `Recall`,
+   `Harvest`, and `Cancel` never read `deposits_paused` and never
+   require the Settings reference input. No actor can keep `Settle` off
+   the state UTxO.
+9. **Capped deployment.** Every adapter's effective cap and
+   `min_reserve_bps` hold after every `Deploy`.
 10. **Rounding.** Every division rounds in the vault's favour.
-
-## Attack classes
-
-To be answered for each transaction:
-
-- Double satisfaction: one output counted for two entries, orders or
-  vaults.
-- Datum hijacking: a continuing state or queue output sent elsewhere.
-- Unexpected assets: dust or extra tokens added to vault outputs.
-- Withdraw-0 bypass: an unpinned script hash.
-- Reward theft: a `vault_stake` withdrawal riding along on any
-  transaction but Harvest or Close.
-- Unpayable payee: an owner or sponsor address the ledger cannot pay,
-  which would block its queue.
-- Queue insertion: skipping ahead, withholding others' links, or
-  racing the insertion point.
-- State contention: repeated state spends that keep Settle out.
-- Order theft: an order spent by anything but its Fill or Cancel.
-- Third-party risk: an adapter's protocol upgraded by its admin.
 
 ## Library usage
 
-| Module                                  | Used | Notes                  |
-|-----------------------------------------|------|------------------------|
-| `contracts_library/settings`            | yes  |                        |
-| `contracts_library/authorization`       | yes  | Settings admin, operator, Cancel owner. |
-| `contracts_library/withdraw_zero`       | yes  | Not for `vault_stake`, which must accept delegation and deregistration. |
-| `contracts_library/upgradeability`      | no   | Variants are new instances by design. |
-| one-shot mint (`vault_state`)           | ours | The library has no one-shot policy helper. |
-| linked list (aiken-design-patterns)     | no   | Nodes hold shares; Settle pays in batches. See *Queue*. |
-| `contracts_library/dao`                 | no   | No governance token or DAO. |
+| Module | Used | Notes |
+|---|---|---|
+| `contracts_library/settings` | yes | |
+| `contracts_library/authorization` | yes | Settings admin, operator, and `Cancel` owner. |
+| `contracts_library/withdraw_zero` | yes | Not used for `vault_stake`, which must accept delegation and deregistration. |
+| `contracts_library/upgradeability` | no | Variants are new instances by design. |
+| one-shot mint (`vault_state`) | ours | No one-shot policy helper in contracts-library. |
+| linked list (`aiken-design-patterns`) | no | Nodes carry shares under `vault` and `Settle` pays in batches. |
+| `contracts_library/dao` | no | No governance token or DAO. |
 
-contracts-library is pre-release and not audited (v0.1.0). It is in
-scope for our audit.
