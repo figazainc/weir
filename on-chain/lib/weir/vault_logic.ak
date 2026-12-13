@@ -235,7 +235,7 @@ pub fn create(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool {
     state.junior_value == state.sponsor_locked,
     state.deployed == [],
     !state.wound_down,
-    is_payable_address(state.sponsor),
+    is_valid_recipient(state.sponsor, wiring),
     stakes_vault(tx, wiring, state.stake_deposit),
   }
 }
@@ -596,6 +596,36 @@ fn nothing_payable(
   }
 }
 
+/// True when `entry` is due on `book` at validity lower bound `lower`
+/// (ignoring whether the reserve can cover `amount`).
+fn entry_is_due(
+  params: VaultParams,
+  tranche: Tranche,
+  entry: QueueEntry,
+  book: VaultState,
+  amount: Int,
+  lower: Int,
+) -> Bool {
+  let (shares, value) = tranche_book(book, tranche)
+  let after = with_tranche(
+    book,
+    tranche,
+    shares - entry.shares,
+    value - amount,
+  )
+  and {
+    lower >= entry.inserted_at + params.admit_delay,
+    when tranche is {
+      Senior -> True
+      // Waived after wind-down, as in Settle.
+      Junior -> book.wound_down || and {
+          lower >= entry.inserted_at + params.junior_notice,
+          junior_floor_holds(params, after),
+        }
+    },
+  }
+}
+
 /// Is the entry at `link` payable on `book`, by the rules Settle
 /// applies? `queue_end` is never payable. Otherwise the node must be a
 /// reference input at exactly that position.
@@ -626,22 +656,8 @@ fn payable_at(
     expect position(key, entry) == link
     let (shares, value) = tranche_book(book, tranche)
     let amount = payout_for(entry.shares, shares, value)
-    let after = with_tranche(
-      book,
-      tranche,
-      shares - entry.shares,
-      value - amount,
-    )
     and {
-      lower >= entry.inserted_at + params.admit_delay,
-      when tranche is {
-        Senior -> True
-        // Waived after wind-down, as in Settle.
-        Junior -> book.wound_down || and {
-            lower >= entry.inserted_at + params.junior_notice,
-            junior_floor_holds(params, after),
-          }
-      },
+      entry_is_due(params, tranche, entry, book, amount, lower),
       !stalled_ok || amount <= reserve(book),
     }
   }
@@ -673,7 +689,7 @@ pub fn place_order(params: VaultParams, wiring: Wiring, tx: Transaction) -> Bool
     vault_inputs(tx, wiring) == [],
     output.address == vault_address(wiring),
     output.reference_script == None,
-    is_payable_address(order.owner),
+    is_valid_recipient(order.owner, wiring),
     mints(tx, wiring.own) == [Pair(order_token_name, 1)],
   }
 }
@@ -1161,8 +1177,10 @@ pub fn recall(
   )
   and {
     old.wound_down || !reserve_floor_holds(params, old) || head_is_short(
+      params,
       wiring,
       old,
+      lower,
       tx,
     ),
     // Each Recall must make progress, or one redeeming a single receipt
@@ -1196,9 +1214,16 @@ fn book_loss(book: VaultState, loss: Int) -> VaultState {
 }
 
 /// True when the queue's head (senior's, or junior's when the senior
-/// queue is empty) needs more than the reserve holds. Roots and the
-/// head node are read from inputs or reference inputs.
-fn head_is_short(wiring: Wiring, book: VaultState, tx: Transaction) -> Bool {
+/// queue is empty) is otherwise payable and needs more than the
+/// reserve holds. Roots and the head node are read from inputs or
+/// reference inputs.
+fn head_is_short(
+  params: VaultParams,
+  wiring: Wiring,
+  book: VaultState,
+  lower: Int,
+  tx: Transaction,
+) -> Bool {
   let senior = root_link(tx, wiring, Senior)
   let (tranche, link) = if senior != queue_end {
     (Senior, senior)
@@ -1212,7 +1237,10 @@ fn head_is_short(wiring: Wiring, book: VaultState, tx: Transaction) -> Bool {
     expect QueueNode { key, entry, .. } = element
     expect position(key, entry) == link
     let (shares, value) = tranche_book(book, tranche)
-    payout_for(entry.shares, shares, value) > reserve(book)
+    let amount = payout_for(entry.shares, shares, value)
+    entry_is_due(params, tranche, entry, book, amount, lower) && amount > reserve(
+      book,
+    )
   }
 }
 
@@ -1286,10 +1314,18 @@ pub fn request(
     // An owner Settle cannot pay would block the queue for good: a
     // malformed address fails at the ledger, and a `vault` payout
     // would be a second vault output, which Settle rejects.
-    is_payable_address(entry.owner),
-    entry.owner.payment_credential != Script(wiring.own),
+    is_valid_recipient(entry.owner, wiring),
     mints(tx, wiring.own) == [Pair(queue_node_name(key), 1)],
   }
+}
+
+/// True when `address` can receive a payout, share output, refund, or
+/// sponsor payment without failing at the ledger or creating an
+/// unexpected `vault` output.
+fn is_valid_recipient(address: Address, wiring: Wiring) -> Bool {
+  is_payable_address(address) && address.payment_credential != Script(
+    wiring.own,
+  )
 }
 
 // ## Admit

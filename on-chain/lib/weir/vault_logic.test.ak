@@ -1157,6 +1157,16 @@ test create_rejects_unpayable_sponsor() fail {
   )
 }
 
+test create_rejects_vault_as_sponsor() fail {
+  let state = VaultState { ..fresh_state(), sponsor: vault_address(wiring) }
+  validate(
+    params(),
+    wiring,
+    types.Create,
+    create_tx(state_output(params(), state)),
+  )
+}
+
 test create_rejects_stake_reward_withdrawal() fail {
   let tx = create_tx(state_output(params(), fresh_state()))
   validate(
@@ -2860,6 +2870,22 @@ test place_order_rejects_unpayable_owner() fail {
   )
 }
 
+test place_order_rejects_vault_as_owner() fail {
+  let order = DepositOrder {
+    ..order_of(Senior, maturity),
+    owner: vault_address(wiring),
+  }
+  validate(
+    params(),
+    wiring,
+    PlaceOrder,
+    Transaction {
+      ..place_order_tx(),
+      outputs: [order_output(order, 100_000_000)],
+    },
+  )
+}
+
 test place_order_rejects_two_order_tokens() fail {
   validate(
     params(),
@@ -3555,6 +3581,145 @@ test fill_rejects_while_the_head_waits_on_a_recall() fail {
       ..tx,
       reference_inputs: senior_head_refs(600_000_000),
       validity_range: interval.between(settle_from, settle_from + 60_000),
+    },
+  )
+}
+
+/// Refs showing senior queue empty and junior node `a` at the head of
+/// the junior queue.
+fn junior_head_refs(shares: Int) -> List<Input> {
+  let a = node(key_a, entry_at(Junior, shares, t_a), queue_end)
+  [
+    genesis_ref(),
+    queue_input(empty_root(Senior), 7),
+    queue_input(relink(empty_root(Junior), link_to(a)), 8),
+    queue_input(a, 9),
+  ]
+}
+
+fn recall_head_params() -> VaultParams {
+  VaultParams {
+    ..capital_params(),
+    adapters: [
+      AdapterEntry {
+        adapter_hash: adapter_a,
+        receipt: VaultAsset(receipt_policy, "receipt"),
+        cap: 2_000_000_000,
+      },
+    ],
+    min_reserve_bps: 0,
+  }
+}
+
+/// Senior head needs 600 > 500 reserve, but is still younger than
+/// `admit_delay`, so it cannot trigger a Recall.
+test recall_rejects_short_head_still_in_admit_delay() fail {
+  let p = recall_head_params()
+  let old = with_position(funded_state(), 900_000_000, 900_000_000)
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      inputs: [state_input(p, old)],
+      reference_inputs: senior_head_refs(600_000_000),
+      outputs: [state_output(p, with_position(old, 0, 0))],
+      redeemers: [
+        adapter_call(Redeem { receipts: 900_000_000, amount: 900_000_000 }),
+      ],
+    },
+  )
+}
+
+/// Junior head needs 100 > 50 reserve (floor holds), but is still in
+/// `junior_notice`, so it cannot trigger a Recall.
+test recall_rejects_short_junior_head_still_in_notice() fail {
+  let p = recall_head_params()
+  let old = with_position(funded_state(), 1_350_000_000, 1_350_000_000)
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      validity_range: interval.between(settle_from, settle_from + 60_000),
+      inputs: [state_input(p, old)],
+      reference_inputs: junior_head_refs(100_000_000),
+      outputs: [state_output(p, with_position(old, 0, 0))],
+      redeemers: [
+        adapter_call(Redeem { receipts: 1_350_000_000, amount: 1_350_000_000 }),
+      ],
+    },
+  )
+}
+
+/// Junior head is past `junior_notice` and needs 200 > 50 reserve, but
+/// paying it would break `min_junior_bps` (200/1200 < 20%), so it
+/// cannot trigger a Recall.
+test recall_rejects_short_junior_head_breaking_floor() fail {
+  let p = recall_head_params()
+  let old = with_position(funded_state(), 1_350_000_000, 1_350_000_000)
+  let after_notice = t_a + p.junior_notice
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      validity_range: interval.between(after_notice, after_notice + 60_000),
+      inputs: [state_input(p, old)],
+      reference_inputs: junior_head_refs(200_000_000),
+      outputs: [state_output(p, with_position(old, 0, 0))],
+      redeemers: [
+        adapter_call(Redeem { receipts: 1_350_000_000, amount: 1_350_000_000 }),
+      ],
+    },
+  )
+}
+
+/// Junior head is past `junior_notice`, keeps `min_junior_bps`
+/// (300/1300 >= 20%), and needs 100 > 50 reserve: Recall succeeds and
+/// pays it.
+test recall_allowed_for_payable_short_junior_head() {
+  let p = recall_head_params()
+  let old = with_position(funded_state(), 1_350_000_000, 1_350_000_000)
+  let a = node(key_a, entry_at(Junior, 100_000_000, t_a), queue_end)
+  let j_root = relink(empty_root(Junior), link_to(a))
+  let after_notice = t_a + p.junior_notice
+  let new = VaultState {
+    ..with_position(old, 0, 0),
+    junior_shares: old.junior_shares - 100_000_000,
+    junior_value: old.junior_value - 100_000_000,
+  }
+  validate(
+    p,
+    wiring,
+    Recall { adapter: adapter_a },
+    Transaction {
+      ..logic_tx(),
+      validity_range: interval.between(after_notice, after_notice + 60_000),
+      inputs: [
+        state_input(p, old),
+        queue_input(j_root, 8),
+        queue_input(a, 9),
+      ],
+      reference_inputs: [genesis_ref(), queue_input(empty_root(Senior), 7)],
+      outputs: [
+        state_output(p, new),
+        queue_output(empty_root(Junior)),
+        Output {
+          address: owner,
+          value: assets.from_lovelace(102_000_000),
+          datum: NoDatum,
+          reference_script: None,
+        },
+      ],
+      mint: assets.from_asset(wiring.own, junior_token_name, -100_000_000)
+        |> assets.add(wiring.own, queue_node_name(key_a), -1),
+      redeemers: [
+        adapter_call(Redeem { receipts: 1_350_000_000, amount: 1_350_000_000 }),
+      ],
     },
   )
 }

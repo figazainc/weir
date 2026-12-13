@@ -681,16 +681,15 @@ To prevent this, the state UTxO size is bounded:
   by `Deploy`), receipts come solely from `adapters`, and all other
   fields have fixed shapes. Sizing assumes integer values remain below
   `2^64`.
-- `Create` funds `min_utxo` for the worst-case state UTxO plus an
-  optional creation-time margin (default `0`): `max_deployed_entries`
-  positions, each holding a receipt under its own policy with the
-  maximum allowed token name length, plus the vault asset. Because
-  validators cannot read protocol parameters, off-chain verification
-  checks this funding.
+- `Create` funds `min_utxo` for the worst-case state UTxO:
+  `max_deployed_entries` positions, each holding a receipt under its
+  own policy with the maximum allowed token name length, plus the vault
+  asset. Because validators cannot read protocol parameters, off-chain
+  verification checks this funding.
 
 Two residual risks remain:
 
-- A `coinsPerUTxOByte` increase exceeding the chosen margin.
+- Any `coinsPerUTxOByte` increase above the creation-time sizing.
 - Share counts growing far past `2^64` after deposits into a tranche
   whose share price has collapsed to dust. Each additional datum byte
   costs a few thousand lovelace, and initial slack absorbs small
@@ -701,7 +700,7 @@ Two residual risks remain:
 
 ### Queue UTxO top-up
 
-Queue UTxOs need no upfront margin. Whenever `Admit` or `Settle`
+Queue UTxOs need no upfront headroom. Whenever `Admit` or `Settle`
 continues a root or node UTxO, the submitter may add lovelace to the
 output and raise its recorded `min_utxo` by the exact same amount:
 
@@ -996,7 +995,9 @@ and settles due queue entries.
 **Rules:**
 - Allowed when the vault is wound down, when the reserve is below
   `min_reserve_bps`, or when the queue head (senior, or junior if the
-  senior queue is empty) requires more than the current reserve.
+  senior queue is empty) is otherwise payable (past `admit_delay`, and
+  for a junior head before wind-down, past `junior_notice` and within
+  `min_junior_bps`) and requires more than the current reserve.
 - Validity range width is at most `max_validity_width`.
 - May target any adapter currently in `deployed`, even one removed from
   Settings, in any order. Reads no Settings. Invokes the adapter's
