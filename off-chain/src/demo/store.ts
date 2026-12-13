@@ -11,7 +11,7 @@ import type { OutRef, ScriptName, Tranche, VaultConfig } from "../vault.js";
 export type LogEntry = {
   id: number;
   at: number;
-  /** Who signed: "operator" (our team wallet), a client's name, or "connected wallet". */
+  /** Who signed: "operator" (the test wallet), a client's name, or "connected wallet". */
   actor: string;
   action: string;
   detail?: string;
@@ -30,7 +30,7 @@ export type Explanation = {
 };
 
 /**
- * A mock client with a wallet of their own: account `account` of the team
+ * A mock client with a wallet of their own: account `account` of the test wallet's
  * mnemonic (MNEMONIC), so no extra secret is stored.
  */
 export type Client = { id: number; name: string; address: string };
@@ -54,7 +54,7 @@ export type ClientMove = {
 
 export type DemoVault = {
   config: VaultConfig;
-  /** Bech32 address of the sponsor: our team wallet. */
+  /** Bech32 address of the sponsor: the test wallet. */
   sponsor: string;
   sponsorLock: bigint;
   /** Reference UTxOs of the published scripts. */

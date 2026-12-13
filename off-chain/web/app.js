@@ -1,4 +1,4 @@
-// weir fund dashboard. Our team wallet (on the server) is the sponsor, the
+// weir fund dashboard. The test wallet (on the server) is the sponsor, the
 // admin and the operator: it creates the fund, fills orders, runs the
 // strategy and pays the queue. Each client has a wallet of their own, also
 // held by the server, and trades in either tranche with it. A connected
@@ -13,6 +13,7 @@ const S = {
   drafts: {}, // input values kept across re-renders
   working: null, // label of the action in flight
   lastExplainId: null,
+  adding: [], // names of clients added here whose wallet the server hasn't reported yet
 };
 
 // ## Formatting
@@ -71,6 +72,13 @@ async function snapshot() {
 }
 
 async function refresh() {
+  // One status read at a time: it reads the chain and can take a few seconds.
+  if (refresh.running) return refresh.running;
+  refresh.running = refreshNow().finally(() => (refresh.running = null));
+  return refresh.running;
+}
+
+async function refreshNow() {
   try {
     S.status = await api(S.wallet ? `status?wallet=${encodeURIComponent(S.wallet.address)}` : "status");
   } catch (error) {
@@ -134,19 +142,19 @@ async function connect(key) {
 
 function renderWallet() {
   const el = $("#wallet");
-  const team = S.status?.team;
-  const teamChip = team
-    ? `<span class="muted">Team wallet (sponsor · admin · operator)</span> ${addrLink(team.address)} <strong class="num">${ada(team.lovelace, 0)}</strong>`
+  const test = S.status?.testWallet;
+  const testChip = test
+    ? `<span class="muted">Test wallet (sponsor · admin · operator)</span> ${addrLink(test.address)} <strong class="num">${ada(test.lovelace, 0)}</strong>`
     : "";
   if (!S.wallet) {
     const found = walletsAvailable();
-    el.innerHTML = teamChip + (found.length === 0
+    el.innerHTML = testChip + (found.length === 0
       ? ""
       : `<span class="muted">· Trade with your own wallet:</span>` +
         found.map((w) => `<button class="small" data-act="connect" data-key="${esc(w.key)}">Connect ${esc(w.name)}</button>`).join(""));
     return;
   }
-  el.innerHTML = `${teamChip} <span class="chip ok">${esc(S.wallet.name)} connected</span>`;
+  el.innerHTML = `${testChip} <span class="chip ok">${esc(S.wallet.name)} connected</span>`;
 }
 
 // ## Sections
@@ -159,12 +167,12 @@ function renderSetup(st) {
     `<label>${label}<input id="${id}" data-draft="${id}" type="number" min="0" value="${esc(d[id] ?? value)}"><span class="dim">${hint}</span></label>`;
   if (!pool.launched) {
     return `<section class="panel"><h2>1. Launch the test strategy</h2>
-      <p>A fake lending pool we control, so the demo can earn yield or crash on demand. One-time; our operator key signs it.</p>
+      <p>A fake lending pool we control, so the demo can earn yield or crash on demand. One-time; the test wallet signs it.</p>
       <button class="primary" data-act="launch-pool" ${S.working ? "disabled" : ""}>Launch strategy pool</button></section>`;
   }
   if (!v || v.phase === "failed") {
     return `<section class="panel"><h2>Create a tranched fund</h2>
-      <p>The sponsor (our team wallet) sets the terms. They're fixed in the contract at creation; a different fund is a new vault.</p>
+      <p>The sponsor (the test wallet) sets the terms. They're fixed in the contract at creation; a different fund is a new vault.</p>
       ${v?.phase === "failed" ? `<p class="bad">The last setup stopped; see the activity log.
         <button class="small" data-act="resume" ${S.working ? "disabled" : ""}>Resume it</button> or create a new fund below.</p>` : ""}
       <div class="form">
@@ -175,14 +183,14 @@ function renderSetup(st) {
         ${field("notice", "Junior notice period (min)", 2, "Juniors wait this long before being paid")}
       </div>
       <button class="primary" data-act="setup" ${S.working ? "disabled" : ""}>Create fund</button>
-      <p class="dim" style="margin-top:10px">The team wallet publishes the contracts (about 5 transactions), registers them, then creates the fund.</p>
+      <p class="dim" style="margin-top:10px">The test wallet publishes the contracts (about 5 transactions), registers them, then creates the fund.</p>
     </section>`;
   }
   if (v.phase === "publishing" || v.phase === "ready") {
     const steps = ["Publish contracts", "Register contracts", "Create vault"];
     const pubs = st.log.filter((e) => steps.includes(e.action)).reverse();
     return `<section class="panel"><h2>Deploying the fund's contracts</h2>
-      <p>The sponsor's first-loss commitment: ${ada(v.sponsorLock, 0)}. The team wallet publishes the scripts, registers them, then creates the fund.</p>
+      <p>The sponsor's first-loss commitment: ${ada(v.sponsorLock, 0)}. The test wallet publishes the scripts, registers them, then creates the fund.</p>
       <ul class="steps">${pubs.map((e) => `<li>${statusChip(e.status)} ${esc(e.action)} <span class="muted">${esc(e.detail ?? "")}</span> ${txLink(e.txHash)}</li>`).join("")}
         <li class="muted">Working… each step waits for the chain (~20–60 s).</li></ul>
       <button class="small danger" data-act="reset" style="margin-left:8px">Start over</button>
@@ -258,23 +266,41 @@ function holderRows(h, who, title, extra) {
       ${addrLink(h.address)} <span class="muted num">${ada(h.lovelace)} in wallet</span> ${extra}</div></td></tr>${row("senior")}${row("junior")}`;
 }
 
+const spinner = (label) => `<span class="spinner" aria-hidden="true"></span><span class="muted">${esc(label)}</span>`;
+
+/** A client being created: their row now, a spinner where their wallet's actions will be. */
+function creatingRows(name) {
+  const row = (t) => `<tr class="sub"><td>${trancheChip(t)}</td>
+    <td class="num dim">—</td><td class="num dim">—</td><td class="num dim">—</td><td class="num dim">—</td>
+    <td><div class="pending-actions">${spinner("Waiting for wallet")}</div></td></tr>`;
+  return `<tr class="holder"><td colspan="6"><div class="holder-head"><strong>${esc(name)}</strong>
+      ${spinner("Creating their wallet…")}</div></td></tr>${row("senior")}${row("junior")}`;
+}
+
 function renderClients(v, st) {
   const d = S.drafts;
   const seed = `+${big(st.seedAda).toLocaleString("en-US")} test ₳`;
   const seedButton = (attrs) =>
-    `<button class="small" ${attrs} ${S.working ? "disabled" : ""} title="Sent from the team wallet">${seed}</button>`;
+    `<button class="small" ${attrs} ${S.working ? "disabled" : ""} title="Sent from the test wallet">${seed}</button>`;
   const clients = v.clients
     .map((c) => holderRows(c, String(c.id), c.name, seedButton(`data-act="seed" data-id="${c.id}" data-name="${esc(c.name)}"`)))
     .join("");
+  // Clients whose wallet is still being created: shown at once, with a spinner for their actions.
+  const ready = new Set(v.clients.map((c) => c.name.toLowerCase()));
+  S.adding = S.adding.filter((n) => !ready.has(n.toLowerCase()));
+  const creatingNames = [...new Set([...(v.creatingClients ?? []).map((c) => c.name), ...S.adding])].filter(
+    (n) => !ready.has(n.toLowerCase()),
+  );
+  const creating = creatingNames.map(creatingRows).join("");
   const you = v.you ? holderRows(v.you, "you", `Your wallet (${S.wallet?.name ?? "connected"})`, seedButton(`data-act="faucet"`)) : "";
   const lock = big(v.state.sponsorLocked);
   return `<section class="panel">
     <div class="panel-head"><h2>Clients</h2><span class="muted">Each client has a wallet of their own, so their units and requests are on chain at their address.</span></div>
     <table>
       <thead><tr><th>Tranche</th><th class="num">Invested</th><th class="num">Units</th><th class="num">Value now</th><th class="num">Yield</th><th></th></tr></thead>
-      <tbody>${clients}${you}
-        ${clients || you ? "" : `<tr><td colspan="6" class="empty">No clients yet. Add one below: they get a wallet of their own, then send them some test ADA.</td></tr>`}
-        ${lock ? `<tr class="holder"><td colspan="6"><div class="holder-head"><strong>Sponsor</strong> <span class="muted">team wallet · first-loss commitment, locked until close</span></div></td></tr>
+      <tbody>${clients}${creating}${you}
+        ${clients || creating || you ? "" : `<tr><td colspan="6" class="empty">No clients yet. Add one below: they get a wallet of their own, then send them some test ADA.</td></tr>`}
+        ${lock ? `<tr class="holder"><td colspan="6"><div class="holder-head"><strong>Sponsor</strong> <span class="muted">test wallet · first-loss commitment, locked until close</span></div></td></tr>
           <tr class="sub"><td>${trancheChip("junior")}</td><td class="num">${ada(v.sponsorLock)}</td><td class="num">${units(lock)}</td><td class="num">${ada(lock * v.price.junior)}</td><td class="num">${signedAda(lock * v.price.junior - big(v.sponsorLock))}</td><td></td></tr>` : ""}
         <tr class="addrow"><td colspan="6"><div class="actions" style="justify-content:flex-start">
           <input placeholder="New client name" data-draft="newName" value="${esc(d.newName ?? "")}" aria-label="New client name">
@@ -326,7 +352,7 @@ function renderOperator(st) {
   const unlinked = [...v.queue.senior, ...v.queue.junior].filter((n) => !n.linked).length;
   const pool = st.pool;
   return `<section class="panel">
-    <div class="panel-head"><h2>Operator &amp; keeper</h2><span class="muted">Signed by our key: ${addrLink(st.team.address)} · ${ada(st.team.lovelace, 0)}</span></div>
+    <div class="panel-head"><h2>Operator &amp; keeper</h2><span class="muted">Signed by the test wallet: ${addrLink(st.testWallet.address)} · ${ada(st.testWallet.lovelace, 0)}</span></div>
     ${st.busy ? `<p class="muted">Working: ${esc(st.busy)}…</p>` : ""}
     <div class="ops">
       <div class="op"><div class="what">Fill subscriptions<small>${v.orders.length} waiting · mints units at today's price, then pays payable redemptions</small></div>
@@ -494,11 +520,23 @@ document.addEventListener("click", async (e) => {
     case "reset":
       if (!confirm("Forget this fund in the dashboard? Its contracts stay on chain.")) return;
       return run("Reset", () => api("vault/reset", {}));
-    case "add-client":
-      return run("Add client", async () => {
-        await api("clients", { name: d.newName ?? "" });
-        d.newName = "";
-      });
+    case "add-client": {
+      // Show the row at once; the server derives the wallet in the background.
+      const name = (d.newName ?? "").trim();
+      if (!name) return toast("Enter the client's name.", true);
+      S.adding.push(name);
+      d.newName = "";
+      render();
+      try {
+        await api("clients", { name });
+      } catch (error) {
+        S.adding = S.adding.filter((n) => n !== name);
+        d.newName = name;
+        toast(`Add client failed: ${error.message ?? error}`, true);
+      }
+      await refresh();
+      return;
+    }
     case "subscribe": {
       const key = `sub_${b.dataset.who}_${b.dataset.tranche}`;
       const amountAda = Number(d[key] ?? 0);
@@ -542,3 +580,8 @@ setInterval(() => {
   // Don't redraw while someone is typing in a field.
   if (!document.activeElement?.dataset?.draft) refresh();
 }, 6000);
+// While a client's wallet is being created, check back sooner.
+setInterval(() => {
+  const creating = S.adding.length > 0 || (S.status?.vault?.creatingClients ?? []).length > 0;
+  if (creating && !document.activeElement?.dataset?.draft) refresh();
+}, 1500);

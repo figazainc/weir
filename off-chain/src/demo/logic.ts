@@ -38,6 +38,24 @@ export function requestMoveFor(vault: DemoVault, e: QueueEntry) {
   );
 }
 
+/**
+ * Book a filled order as its owner's investment. An order whose
+ * confirmation the server missed is booked now, from the chain.
+ */
+export function bookFill(
+  vault: DemoVault,
+  order: { txHash: string; owner: string; tranche: Tranche; amount: bigint },
+  shares: bigint,
+): void {
+  let move = moveFor(vault, order.txHash);
+  if (move === undefined) {
+    move = { owner: order.owner, tranche: order.tranche, kind: "order", amount: order.amount, txHash: order.txHash, status: "placed" };
+    vault.moves.push(move);
+  }
+  move.status = "filled";
+  move.shares = shares;
+}
+
 export type Book = Pick<VaultState, "seniorShares" | "seniorValue" | "juniorShares" | "juniorValue">;
 
 /**
@@ -46,8 +64,12 @@ export type Book = Pick<VaultState, "seniorShares" | "seniorValue" | "juniorShar
  */
 export function markPaid(vault: DemoVault, paid: QueueEntry[], book: Book, amounts?: bigint[]) {
   paid.forEach((e, i) => {
-    const move = requestMoveFor(vault, e);
-    if (move === undefined) return;
+    // A request whose confirmation the server missed (a restart, say) is booked now, from the chain.
+    let move = requestMoveFor(vault, e);
+    if (move === undefined) {
+      move = { owner: e.owner, tranche: e.tranche, kind: "request", amount: e.shares, txHash: "", status: "placed", insertedAt: e.insertedAt };
+      vault.moves.push(move);
+    }
     move.status = "paid";
     const [shares, value] =
       e.tranche === "senior" ? [book.seniorShares, book.seniorValue] : [book.juniorShares, book.juniorValue];
@@ -196,23 +218,31 @@ export function pickSeed(utxos: UTxO[], sponsorLock: bigint): UTxO | undefined {
   return largest !== undefined && lovelaceIn(largest) >= sponsorLock + 20n * ADA ? largest : undefined;
 }
 
-/** A new client: a checked name and the next unused account of the team mnemonic. */
-export function newClient(vault: DemoVault, nextAccount: number | undefined, rawName: unknown): { id: number; name: string } {
+/**
+ * A new client: a checked name and the next unused account of the test
+ * wallet's mnemonic. `taken` is every client, including ones whose wallet is
+ * still being created.
+ */
+export function newClient(
+  taken: { id: number; name: string }[],
+  nextAccount: number | undefined,
+  rawName: unknown,
+): { id: number; name: string } {
   const name = String(rawName ?? "").trim().slice(0, 40);
   if (name === "") throw new HttpError(400, "Enter the client's name.");
-  if (vault.clients.some((c) => c.name.toLowerCase() === name.toLowerCase()))
+  if (taken.some((c) => c.name.toLowerCase() === name.toLowerCase()))
     throw new HttpError(409, `${name} is already a client.`);
-  const used = Math.max(0, ...vault.clients.map((c) => c.id));
+  const used = Math.max(0, ...taken.map((c) => c.id));
   return { id: Math.max(nextAccount ?? 1, used + 1), name };
 }
 
-/** Test ADA the team wallet can send, keeping 50 ADA back for its own fees. */
-export function checkCanSend(available: bigint, lovelace: bigint, teamAddress: string): void {
+/** Test ADA the test wallet can send, keeping 50 ADA back for its own fees. */
+export function checkCanSend(available: bigint, lovelace: bigint, testAddress: string): void {
   if (available < lovelace + 50n * ADA)
     throw new HttpError(
       409,
-      `The team wallet has only ${adaText(available)}, not enough to send ${adaText(lovelace)}. ` +
-        `Refill it from the preview faucet: ${teamAddress}`,
+      `The test wallet has only ${adaText(available)}, not enough to send ${adaText(lovelace)}. ` +
+        `Refill it from the preview faucet: ${testAddress}`,
     );
 }
 

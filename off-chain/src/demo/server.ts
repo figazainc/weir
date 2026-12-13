@@ -55,6 +55,7 @@ import {
 import {
   ADA,
   adaText,
+  bookFill,
   bookResult,
   checkCanSend,
   describeTrade,
@@ -88,7 +89,7 @@ import {
 
 // Demo server for the tranche-vault dashboard (`just demo`).
 //
-// Roles: our team wallet (MNEMONIC) is the sponsor, the admin and the
+// Roles: the test wallet (MNEMONIC) is the sponsor, the admin and the
 // operator. It creates the vault and locks the sponsor's first-loss
 // commitment, fills orders, deploys to the strategy, recalls, settles,
 // and administers the test-only fake lending pool ("earn yield",
@@ -99,10 +100,11 @@ import {
 // transactions and the wallet only signs, so the Demeter key never reaches
 // the browser. Everything is a real preview transaction.
 
-/** What one "send test ADA" click gives a client or the connected wallet, from the team wallet. */
+/** What one "send test ADA" click gives a client or the connected wallet, from the test wallet. */
 const SEED_ADA = 200n;
 const PORT = Number(process.env.DEMO_PORT ?? 8787);
-const STORE_PATH = resolve("demo.json");
+/** DEMO_STORE points a test run at a copy, leaving the real demo.json alone. */
+const STORE_PATH = resolve(process.env.DEMO_STORE ?? "demo.json");
 const WEB_ROOT = resolve("web");
 /**
  * Widest validity window a new vault accepts. Windows open at the last
@@ -134,12 +136,12 @@ if (!envResult.ok) {
   process.exit(1);
 }
 const env = envResult.env;
-const { wallet: team, provider } = await createWalletFromEnv(env);
+const { wallet: testMesh, provider } = await createWalletFromEnv(env);
 const network = await resolveNetwork(env, provider);
 const networkId = env.networkId;
-const teamAddress = await team.getChangeAddress();
-const teamKeyHash = deserializeAddress(teamAddress).pubKeyHash;
-const fake = fakeLending(blueprint, teamKeyHash, networkId);
+const testAddress = await testMesh.getChangeAddress();
+const testKeyHash = deserializeAddress(testAddress).pubKeyHash;
+const fake = fakeLending(blueprint, testKeyHash, networkId);
 const adapter = fakeAdapter(provider, fake);
 
 const store: DemoStore = migrateStore(loadStore(STORE_PATH));
@@ -147,7 +149,7 @@ const persist = () => saveStore(STORE_PATH, store);
 
 const base = { provider, network };
 
-// ## Signers: the team wallet and each client's
+// ## Signers: the test wallet and each client's
 //
 // A signer's transactions run one at a time, each after the previous one is
 // confirmed, so no build selects a UTxO another one just spent. Different
@@ -180,13 +182,13 @@ function payerOf(s: Signer) {
   };
 }
 
-const teamSigner = signer("operator", team, teamAddress);
-const teamWallet = payerOf(teamSigner);
-const asTeam = { ...base, wallet: teamWallet };
+const testSigner = signer("operator", testMesh, testAddress);
+const testPayer = payerOf(testSigner);
+const asTest = { ...base, wallet: testPayer };
 
 const clientSigners = new Map<number, Signer>();
 
-/** Account `account` of the team mnemonic: a client's own wallet. */
+/** Account `account` of the test wallet's mnemonic: a client's own wallet. */
 async function clientWallet(account: number): Promise<{ wallet: MeshWallet; address: string }> {
   const wallet = new MeshWallet({
     networkId,
@@ -276,7 +278,7 @@ type OperatorBuild = {
 };
 
 const operatorTx = (action: string, detail: string | undefined, build: () => Promise<OperatorBuild>) =>
-  signerTx(teamSigner, action, detail, build);
+  signerTx(testSigner, action, detail, build);
 
 /**
  * Build, sign and submit with `who`'s wallet. Resolves when first submitted.
@@ -562,6 +564,7 @@ async function vaultStatus(vault: DemoVault, wallet?: string) {
       fillBatch: params.fillBatch,
     },
     clients: vault.clients,
+    creatingClients,
     moves: vault.moves,
   };
   if (vault.phase === "publishing" || vault.phase === "failed") return summary;
@@ -680,8 +683,8 @@ async function vaultStatus(vault: DemoVault, wallet?: string) {
 }
 
 async function status(wallet?: string) {
-  const [teamAda, pool, now] = await Promise.all([
-    walletAda(teamAddress),
+  const [testAda, pool, now] = await Promise.all([
+    walletAda(testAddress),
     poolStatus(),
     chainTime(provider),
   ]);
@@ -698,9 +701,9 @@ async function status(wallet?: string) {
   return {
     network: env.network,
     chainTime: now,
-    team: { address: teamAddress, lovelace: teamAda },
+    testWallet: { address: testAddress, lovelace: testAda },
     seedAda: SEED_ADA,
-    busy: teamSigner.busy,
+    busy: testSigner.busy,
     pool,
     vault,
     vaultError,
@@ -708,7 +711,7 @@ async function status(wallet?: string) {
   };
 }
 
-// ## Vault setup: our team wallet publishes, registers and creates it, as sponsor
+// ## Vault setup: the test wallet publishes, registers and creates it, as sponsor
 
 async function pickStakePool(): Promise<string> {
   const configured = (process.env.DEMO_STAKE_POOL ?? "").trim();
@@ -741,12 +744,12 @@ async function setupVault(body: { form?: SetupForm }) {
   const pool = await poolStatus();
   if (!pool.launched) throw new HttpError(409, "Launch the strategy pool first.");
 
-  // The seed is the team wallet's largest UTxO; publishing leaves it alone (see payerOf).
-  const seed = pickSeed(await teamWallet.getUtxos(), sponsorLock);
+  // The seed is the test wallet's largest UTxO; publishing leaves it alone (see payerOf).
+  const seed = pickSeed(await testPayer.getUtxos(), sponsorLock);
   if (seed === undefined)
     throw new HttpError(
       400,
-      `The team wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the preview faucet: ${teamAddress}`,
+      `The test wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the preview faucet: ${testAddress}`,
     );
 
   const juniorBonusBps = bps(form.juniorBonusBps, 2_000);
@@ -763,7 +766,7 @@ async function setupVault(body: { form?: SetupForm }) {
       juniorNotice: BigInt(Math.round(Number(form.juniorNoticeMin ?? 2) * 60_000)),
       maxValidityWidth: BigInt(MAX_WINDOW_MS),
       admitDelay: 30_000n,
-      operator: { kind: "key", hash: teamKeyHash },
+      operator: { kind: "key", hash: testKeyHash },
       fillBatch: 3n,
       maxDeployedEntries: 1n,
     },
@@ -772,7 +775,7 @@ async function setupVault(body: { form?: SetupForm }) {
   };
   const vault: DemoVault = {
     config,
-    sponsor: teamAddress,
+    sponsor: testAddress,
     sponsorLock,
     refs: {},
     phase: "publishing",
@@ -789,7 +792,7 @@ async function setupVault(body: { form?: SetupForm }) {
 
 /**
  * Publish the vault's scripts, register its credentials and create it,
- * all with the team wallet. Resumable: steps already done are skipped.
+ * all with the test wallet. Resumable: steps already done are skipped.
  */
 async function publishAndRegister(vault: DemoVault): Promise<void> {
   vault.phase = "publishing";
@@ -803,7 +806,7 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
       const { confirmed } = await operatorTx(
         "Publish contracts",
         `${n}/${PUBLISH_BATCHES.length}: ${names.join(", ")}`,
-        async () => ({ built: await publishScripts(asTeam, scripts, names) }),
+        async () => ({ built: await publishScripts(asTest, scripts, names) }),
       );
       const txHash = await confirmed;
       if (txHash === undefined) throw new Error(`Publishing ${names.join(", ")} did not land.`);
@@ -821,10 +824,10 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
         vault.refs[name as ScriptName] = { txHash: utxo!.input.txHash, outputIndex: utxo!.input.outputIndex };
       persist();
     }
-    await serial(teamSigner, "Register contracts", async () => {
+    await serial(testSigner, "Register contracts", async () => {
       const entry = addLog("operator", "Register contracts", "withdraw-0 credentials of the vault, yield and adapter");
       try {
-        await registerVaultSkipping(asTeam, await scriptsOf(vault), [fake.adapterHash]);
+        await registerVaultSkipping(asTest, await scriptsOf(vault), [fake.adapterHash]);
         entry.status = "confirmed";
         persist();
       } catch (error) {
@@ -837,7 +840,7 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
     const { confirmed } = await operatorTx("Create vault", `sponsor locks ${vault.sponsorLock / ADA} ADA as junior`, async () => {
       const scripts = await scriptsOf(vault);
       const built = await createVault({
-        ...asTeam,
+        ...asTest,
         scripts,
         config: vault.config,
         sponsor: vault.sponsor,
@@ -928,17 +931,32 @@ function clientById(id: unknown): Client {
   return client;
 }
 
-async function addClient(body: { name?: unknown }): Promise<Client> {
+/** Clients whose wallet is still being derived: shown at once, ready to trade once derived. */
+const creatingClients: { id: number; name: string }[] = [];
+
+/**
+ * Add a client now and derive their wallet (a fresh account of the test
+ * wallet's mnemonic) in the background; the dashboard shows them as being
+ * created until it is ready.
+ */
+function addClient(body: { name?: unknown }): { id: number; name: string } {
   const vault = requireVault();
-  // A fresh account of the team mnemonic: every client gets a wallet of their own.
-  const { id, name } = newClient(vault, store.nextAccount, body.name);
+  const { id, name } = newClient([...vault.clients, ...creatingClients], store.nextAccount, body.name);
   store.nextAccount = id + 1;
-  const { wallet, address } = await clientWallet(id);
-  const client: Client = { id, name, address };
-  clientSigners.set(id, signer(name, wallet, address));
-  vault.clients.push(client);
   persist();
-  return client;
+  const creating = { id, name };
+  creatingClients.push(creating);
+  void clientWallet(id)
+    .then(({ wallet, address }) => {
+      clientSigners.set(id, signer(name, wallet, address));
+      vault.clients.push({ id, name, address });
+    })
+    .catch((error) => fail(addLog("operator", "Create client wallet", name), error))
+    .finally(() => {
+      creatingClients.splice(creatingClients.indexOf(creating), 1);
+      persist();
+    });
+  return creating;
 }
 
 /** A client's trade, signed with their wallet. */
@@ -952,13 +970,13 @@ async function clientTrade(id: unknown, body: TradeBody) {
   });
 }
 
-/** Send test ADA from the team wallet. */
+/** Send test ADA from the test wallet. */
 async function sendTestAda(address: string, to: string) {
   const lovelace = SEED_ADA * ADA;
-  checkCanSend(await walletAda(teamAddress), lovelace, teamAddress);
+  checkCanSend(await walletAda(testAddress), lovelace, testAddress);
   return operatorTx("Send test ADA", `${SEED_ADA.toLocaleString("en-US")} ADA to ${to}`, async () => {
     const builder = new TxBuilder({ network, provider });
-    return { built: await builder.build([output({ address, value: { lovelace } })], { payer: teamWallet }) };
+    return { built: await builder.build([output({ address, value: { lovelace } })], { payer: testPayer }) };
   });
 }
 
@@ -1009,7 +1027,7 @@ async function operatorAction(action: string, body: OperatorBody) {
     case "launch-pool": {
       if ((await poolStatus()).launched) throw new HttpError(409, "The pool is already launched.");
       return operatorTx("Launch strategy pool", "test-only fake lending protocol", async () => ({
-        built: await launchPool({ ...asTeam, fake, adminKeyHash: teamKeyHash }),
+        built: await launchPool({ ...asTest, fake, adminKeyHash: testKeyHash }),
       }));
     }
     case "faucet":
@@ -1023,7 +1041,7 @@ async function operatorAction(action: string, body: OperatorBody) {
         );
         const before = (await readVault(provider, scripts, networkId))!.state;
         const { built, filled, paid } = await fillOrders({
-          ...asTeam,
+          ...asTest,
           scripts,
           params: vault.config.params,
           ...timing(vault),
@@ -1035,11 +1053,7 @@ async function operatorAction(action: string, body: OperatorBody) {
             const lines: string[] = [];
             filled.forEach((f, i) => {
               const o = orders[i]!;
-              const move = moveFor(vault, o.utxo.input.txHash);
-              if (move !== undefined) {
-                move.status = "filled";
-                move.shares = f.shares;
-              }
+              bookFill(vault, { txHash: o.utxo.input.txHash, owner: o.order.owner, tranche: o.order.tranche, amount: o.amount }, f.shares);
               const who = nameOf(vault, o.order.owner) ?? "An order";
               const unitPrice = Number(o.amount) / Number(f.shares);
               lines.push(
@@ -1062,7 +1076,7 @@ async function operatorAction(action: string, body: OperatorBody) {
         if (view.unlinked.length === 0) continue;
         results.push(
           await operatorTx("Admit to queue", `${view.unlinked.length} ${tranche} request(s)`, async () => ({
-            built: (await admitNodes({ ...asTeam, scripts, tranche })).built,
+            built: (await admitNodes({ ...asTest, scripts, tranche })).built,
           })),
         );
       }
@@ -1073,7 +1087,7 @@ async function operatorAction(action: string, body: OperatorBody) {
       const vault = requireVault("live");
       return operatorTx("Settle queue", "pay redemptions: seniors first, then juniors, oldest first", async () => {
         const { built, paid, amounts } = await settleQueue({
-          ...asTeam,
+          ...asTest,
           scripts: await scriptsOf(vault),
           params: vault.config.params,
           ...timing(vault),
@@ -1104,7 +1118,7 @@ async function operatorAction(action: string, body: OperatorBody) {
       return operatorTx("Deploy to strategy", `${Number(amount) / 1e6} ADA`, async () => ({
         built: (
           await deployToAdapter({
-            ...asTeam,
+            ...asTest,
             scripts: await scriptsOf(vault),
             params: vault.config.params,
           ...timing(vault),
@@ -1120,7 +1134,7 @@ async function operatorAction(action: string, body: OperatorBody) {
         const before = (await readVault(provider, await scriptsOf(vault), networkId))!.state;
         const principal = before.deployed[0]?.[1].principal ?? 0n;
         const { built, gain, paid, amount } = await recallFromAdapter({
-          ...asTeam,
+          ...asTest,
           scripts: await scriptsOf(vault),
           params: vault.config.params,
           ...timing(vault),
@@ -1155,7 +1169,7 @@ async function operatorAction(action: string, body: OperatorBody) {
       return operatorTx("Harvest staking rewards", undefined, async () => {
         const before = (await readVault(provider, await scriptsOf(vault), networkId))!.state;
         const { built, rewards } = await harvestVault({
-          ...asTeam,
+          ...asTest,
           scripts: await scriptsOf(vault),
           params: vault.config.params,
           ...timing(vault),
@@ -1189,7 +1203,7 @@ async function operatorAction(action: string, body: OperatorBody) {
           // A gain is paid in (we top the pool up); a loss lowers what the pool owes.
           const claim = action === "yield" ? state.claim + delta : state.claim - delta;
           const newLiquid = action === "yield" ? liquid + delta : liquid < claim ? liquid : claim;
-          const built = await adjustPool({ ...asTeam, fake, adminKeyHash: teamKeyHash, claim, liquid: newLiquid });
+          const built = await adjustPool({ ...asTest, fake, adminKeyHash: testKeyHash, claim, liquid: newLiquid });
           const live = await liveState();
           const position = live?.state.deployed[0]?.[1];
           const explain = (): Explanation => {
@@ -1284,14 +1298,14 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { phase: "publishing" });
     }
     if (route === "POST /api/vault/reset") {
-      if (teamSigner.busy !== null) throw new HttpError(409, `Wait for "${teamSigner.busy}" to finish.`);
+      if (testSigner.busy !== null) throw new HttpError(409, `Wait for "${testSigner.busy}" to finish.`);
       store.vault = undefined;
       store.logSince = Date.now();
       scriptsCache = null;
       persist();
       return send(res, 200, { ok: true });
     }
-    if (route === "POST /api/clients") return send(res, 200, await addClient(body));
+    if (route === "POST /api/clients") return send(res, 200, addClient(body));
     const clientRoute = url.pathname.match(/^\/api\/clients\/(\d+)\/(seed|trade)$/);
     if (clientRoute !== null) {
       if (clientRoute[2] === "seed") {
@@ -1328,5 +1342,5 @@ if (store.vault?.phase === "publishing" || store.vault?.phase === "ready") void 
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`weir demo on http://localhost:${PORT}  (network ${env.network})`);
-  console.log(`  team wallet (sponsor, admin, operator): ${teamAddress}`);
+  console.log(`  test wallet (sponsor, admin, operator): ${testAddress}`);
 });

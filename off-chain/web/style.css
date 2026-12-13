@@ -99,8 +99,9 @@ td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: mid
 tr:last-child td { border-bottom: none; }
 th.num { text-align: right; }
 .actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
-.trade { display: grid; grid-template-columns: 72px auto; gap: 6px; align-items: center; justify-content: end; }
+.trade { display: grid; grid-template-columns: 92px auto; gap: 6px; align-items: center; justify-content: end; }
 .trade button { width: 100%; }
+.trade input.amt { width: 100%; min-width: 0; }
 .addrow td { border-top: 1px solid var(--line); padding-top: 12px; }
 
 .queue { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -152,3 +153,6 @@ th.num { text-align: right; }
 .holder-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .holder-head button { margin-left: auto; }
 tr.sub td:first-child { padding-left: 14px; }
+.spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--lime); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.pending-actions { display: flex; justify-content: flex-end; align-items: center; min-height: 32px; }

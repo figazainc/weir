@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { QueueEntry, VaultState } from "../vault.js";
 import {
   ADA,
+  bookFill,
   bookResult,
   checkCanSend,
   describeTrade,
@@ -22,19 +23,19 @@ import type { ClientMove, DemoStore, DemoVault } from "./store.js";
 
 const ANA = "addr_test1_ana";
 const BRUNO = "addr_test1_bruno";
-const TEAM = "addr_test1_team";
+const TEST = "addr_test1_test";
 
 function utxo(txHash: string, outputIndex: number, lovelace: bigint): UTxO {
   return {
     input: { txHash, outputIndex },
-    output: { address: TEAM, amount: [{ unit: "lovelace", quantity: lovelace.toString() }] },
+    output: { address: TEST, amount: [{ unit: "lovelace", quantity: lovelace.toString() }] },
   };
 }
 
 function vault(over: Partial<DemoVault> = {}): DemoVault {
   return {
     config: {} as DemoVault["config"],
-    sponsor: TEAM,
+    sponsor: TEST,
     sponsorLock: 100n * ADA,
     refs: {},
     phase: "live",
@@ -128,32 +129,38 @@ describe("pickSeed", () => {
 
 describe("newClient", () => {
   it("takes the next account and a trimmed name", () => {
-    expect(newClient(vault({ clients: [] }), undefined, "  Carla  ")).toEqual({ id: 1, name: "Carla" });
-    expect(newClient(vault({ clients: [] }), 7, "Carla")).toEqual({ id: 7, name: "Carla" });
+    expect(newClient(vault({ clients: [] }).clients, undefined, "  Carla  ")).toEqual({ id: 1, name: "Carla" });
+    expect(newClient(vault({ clients: [] }).clients, 7, "Carla")).toEqual({ id: 7, name: "Carla" });
   });
 
   it("never reuses an account a client already has", () => {
-    expect(newClient(vault(), 1, "Carla").id).toBe(3);
+    expect(newClient(vault().clients, 1, "Carla").id).toBe(3);
   });
 
   it("refuses an empty name and a name already taken, ignoring case", () => {
-    expect(statusOf(() => newClient(vault(), 3, "   "))).toBe(400);
-    expect(statusOf(() => newClient(vault(), 3, "ana"))).toBe(409);
+    expect(statusOf(() => newClient(vault().clients, 3, "   "))).toBe(400);
+    expect(statusOf(() => newClient(vault().clients, 3, "ana"))).toBe(409);
+  });
+
+  it("counts clients whose wallet is still being created", () => {
+    const creating = [...vault().clients, { id: 3, name: "Carla" }];
+    expect(newClient(creating, 3, "Diego").id).toBe(4);
+    expect(statusOf(() => newClient(creating, 4, "carla"))).toBe(409);
   });
 
   it("caps the name at 40 characters", () => {
-    expect(newClient(vault(), 3, "x".repeat(60)).name).toHaveLength(40);
+    expect(newClient(vault().clients, 3, "x".repeat(60)).name).toHaveLength(40);
   });
 });
 
 describe("checkCanSend", () => {
-  it("keeps 50 ADA back for the team wallet's own fees", () => {
-    expect(statusOf(() => checkCanSend(250n * ADA, 200n * ADA, TEAM))).toBeUndefined();
-    expect(statusOf(() => checkCanSend(249n * ADA, 200n * ADA, TEAM))).toBe(409);
+  it("keeps 50 ADA back for the test wallet's own fees", () => {
+    expect(statusOf(() => checkCanSend(250n * ADA, 200n * ADA, TEST))).toBeUndefined();
+    expect(statusOf(() => checkCanSend(249n * ADA, 200n * ADA, TEST))).toBe(409);
   });
 
-  it("says where to refill the team wallet", () => {
-    expect(() => checkCanSend(10n * ADA, 200n * ADA, TEAM)).toThrow(TEAM);
+  it("says where to refill the test wallet", () => {
+    expect(() => checkCanSend(10n * ADA, 200n * ADA, TEST)).toThrow(TEST);
   });
 });
 
@@ -189,7 +196,7 @@ describe("nameOf", () => {
     const v = vault();
     expect(nameOf(v, ANA, "addr_test1_lace")).toBe("Ana");
     expect(nameOf(v, "addr_test1_lace", "addr_test1_lace")).toBe("Your wallet");
-    expect(nameOf(v, TEAM)).toBe("Sponsor");
+    expect(nameOf(v, TEST)).toBe("Sponsor");
     expect(nameOf(v, "addr_test1_stranger")).toBeUndefined();
   });
 });
@@ -219,6 +226,31 @@ describe("withdrawals are matched to their owner", () => {
       ["paid", 11n * ADA],
       ["paid", 12n * ADA],
     ]);
+  });
+});
+
+describe("booking what the server missed", () => {
+  it("books a filled order it never saw confirm, from the chain", () => {
+    const v = vault();
+    bookFill(v, { txHash: "o1", owner: ANA, tranche: "junior", amount: 40n * ADA }, 40n * ADA);
+    expect(v.moves).toEqual([
+      { owner: ANA, tranche: "junior", kind: "order", amount: 40n * ADA, txHash: "o1", status: "filled", shares: 40n * ADA },
+    ]);
+  });
+
+  it("marks an order it did see as filled, once", () => {
+    const v = vault({
+      moves: [{ owner: ANA, tranche: "senior", kind: "order", amount: 60n * ADA, txHash: "o1", status: "placed" }],
+    });
+    bookFill(v, { txHash: "o1", owner: ANA, tranche: "senior", amount: 60n * ADA }, 55n * ADA);
+    expect(v.moves).toHaveLength(1);
+    expect(v.moves[0]).toMatchObject({ status: "filled", shares: 55n * ADA });
+  });
+
+  it("books a payout for a request it never saw confirm", () => {
+    const v = vault();
+    markPaid(v, [entry(BRUNO, 10n * ADA)], { seniorShares: 0n, seniorValue: 0n, juniorShares: 0n, juniorValue: 0n }, [10n * ADA]);
+    expect(v.moves).toMatchObject([{ owner: BRUNO, kind: "request", amount: 10n * ADA, status: "paid", payout: 10n * ADA }]);
   });
 });
 
