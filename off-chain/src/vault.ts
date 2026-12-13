@@ -754,11 +754,14 @@ export async function createVault(
   const protocol = await input.provider.fetchProtocolParameters(Number.NaN);
   const stakeDeposit = preRegistered ? 0n : BigInt(protocol.keyDeposit);
   let settingsUtxo: UTxO | undefined;
+  let stakePool = config.stakePool;
   if (config.params.settings !== null) {
     if (input.settings === undefined)
       throw new Error("This vault needs its Settings ref");
     settingsUtxo = await findSettingsUtxo(input.provider, input.settings);
     if (settingsUtxo === undefined) throw new Error("Settings UTxO not found");
+    stakePool = decodeSettings(settingsUtxo.output.plutusData!).state.current
+      .stakePool;
   }
   const seed = (
     await input.provider.fetchUTxOs(config.seed.txHash, config.seed.outputIndex)
@@ -820,13 +823,13 @@ export async function createVault(
     preRegistered
       ? certificate.stakeAndVoteDelegation({
           stake: { type: "SCRIPT", value: scripts.stakeHash },
-          pool: config.stakePool,
+          pool: stakePool,
           drep: "alwaysAbstain",
           witness: { plutus: scripts.sources.stake, redeemer: { data: VOID } },
         })
       : certificate.stakeVoteRegistrationAndDelegation({
           stake: { type: "SCRIPT", value: scripts.stakeHash },
-          pool: config.stakePool,
+          pool: stakePool,
           drep: "alwaysAbstain",
           deposit: stakeDeposit,
           witness: { plutus: scripts.sources.stake, redeemer: { data: VOID } },
@@ -887,18 +890,67 @@ export function depositOrderData(o: DepositOrder): Data {
   ]);
 }
 
-/** `minUtxo` lovelace plus `amount` of the vault asset. */
-function assetValue(
+/** `minUtxo` lovelace plus `amount` of the vault asset (omitting 0 native tokens). */
+export function assetValue(
   params: VaultParams,
   minUtxo: bigint,
   amount: bigint,
 ): Record<string, bigint> {
-  return params.asset.policyId === ""
-    ? { lovelace: minUtxo + amount }
-    : {
-        lovelace: minUtxo,
-        [params.asset.policyId + params.asset.assetName]: amount,
-      };
+  if (params.asset.policyId === "") return { lovelace: minUtxo + amount };
+  const value: Record<string, bigint> = { lovelace: minUtxo };
+  if (amount > 0n)
+    value[params.asset.policyId + params.asset.assetName] = amount;
+  return value;
+}
+
+type ProtocolParams = Awaited<ReturnType<IFetcher["fetchProtocolParameters"]>>;
+
+/** Payout output for `entry`, topped up to `minCoin` if `coinsPerUTxOByte` rose. */
+function payoutOutput(
+  params: VaultParams,
+  protocol: ProtocolParams,
+  entry: QueueEntry,
+  amount: bigint,
+) {
+  const make = (lovelace: bigint) =>
+    output({
+      address: entry.owner,
+      value: assetValue(params, lovelace, amount),
+    });
+  const required = minCoin(make(entry.minUtxo), protocol);
+  const minLovelace =
+    params.asset.policyId === ""
+      ? required > amount
+        ? required - amount
+        : 0n
+      : required;
+  return make(minLovelace > entry.minUtxo ? minLovelace : entry.minUtxo);
+}
+
+/** First slot start at or after `time` (POSIX ms). */
+export function slotAtOrAfter(
+  builder: Pick<TxBuilder, "slotAt" | "timeAt">,
+  time: number,
+): number {
+  const slot = builder.slotAt(time);
+  const start = builder.timeAt(slot);
+  return start >= time ? start : builder.timeAt(slot + 1);
+}
+
+/** Slot-aligned validity upper bound within `max_validity_width` and before `maturity`. */
+export function boundedUntilBeforeMaturity(
+  builder: Pick<TxBuilder, "slotAt" | "timeAt">,
+  from: number,
+  ttlMs: number,
+  params: VaultParams,
+): number {
+  const width = Math.min(ttlMs, Number(params.maxValidityWidth));
+  const until = slotStart(
+    builder,
+    Math.min(from + width, Number(params.maturity) - 1),
+  );
+  if (until <= from) throw new Error("Vault has reached maturity");
+  return until;
 }
 
 function orderOutput(
@@ -1045,11 +1097,12 @@ export async function fillOrders(
     builder,
     input.now ?? (await chainTime(input.provider)),
   );
-  const width = Math.min(
+  const until = boundedUntilBeforeMaturity(
+    builder,
+    from,
     input.ttlMs ?? FILL_TTL_MS,
-    Number(params.maxValidityWidth),
+    params,
   );
-  const until = Math.min(from + width, Number(params.maturity) - 1);
   const orders = sortByInput(
     (
       input.orders ??
@@ -1145,9 +1198,7 @@ export async function fillOrders(
     // Positional: state, root, payouts, then share outputs in input order.
     stateOutput(scripts, params, final),
     ...(root !== undefined ? [root.part] : []),
-    ...paid.map((e, i) =>
-      output({ address: e.owner, value: assetValue(params, e.minUtxo, amounts[i]!) }),
-    ),
+    ...paid.map((e, i) => payoutOutput(params, protocol, e, amounts[i]!)),
     ...filled.map((f) => shareOutput(f.order, f.shares)),
     referenceInput({ utxo: genesis }),
     settingsUtxo !== undefined && referenceInput({ utxo: settingsUtxo }),
@@ -1243,6 +1294,7 @@ async function planPayment(
 function paymentParts(
   scripts: VaultScripts,
   params: VaultParams,
+  protocol: ProtocolParams,
   plan: PaymentPlan,
 ): { inputs: PartEntry[]; outputs: PartEntry[]; burns: Record<string, bigint> } {
   const spendVault = (utxo: UTxO) =>
@@ -1265,10 +1317,7 @@ function paymentParts(
     outputs: [
       plan.root.part,
       ...plan.nodes.map((n, i) =>
-        output({
-          address: n.entry.owner,
-          value: assetValue(params, n.entry.minUtxo, plan.amounts[i]!),
-        }),
+        payoutOutput(params, protocol, n.entry, plan.amounts[i]!),
       ),
     ],
     burns,
@@ -1362,11 +1411,12 @@ export async function deployToAdapter(
     builder,
     input.now ?? (await chainTime(input.provider)),
   );
-  const width = Math.min(
+  const until = boundedUntilBeforeMaturity(
+    builder,
+    from,
     input.ttlMs ?? CAPITAL_TTL_MS,
-    Number(params.maxValidityWidth),
+    params,
   );
-  const until = Math.min(from + width, Number(params.maturity) - 1);
   const receipts = await adapter.quoteSupply(amount);
   const held = old.deployed.find(([h]) => h === adapter.hash)?.[1] ?? {
     principal: 0n,
@@ -1496,6 +1546,7 @@ export async function recallFromAdapter(
     input.ttlMs ?? CAPITAL_TTL_MS,
     Number(params.maxValidityWidth),
   );
+  const until = slotStart(builder, from + width);
   const plan = await planPayment(
     input.provider,
     scripts,
@@ -1505,7 +1556,8 @@ export async function recallFromAdapter(
     from,
     true,
   );
-  const queueParts = paymentParts(scripts, params, plan);
+  const protocol = await input.provider.fetchProtocolParameters(Number.NaN);
+  const queueParts = paymentParts(scripts, params, protocol, plan);
   // With nothing paid, the proofs include the head node, which the
   // contract also reads when the head being short is the reason.
   const parts: PartEntry[] = [
@@ -1525,7 +1577,7 @@ export async function recallFromAdapter(
     // After the positional outputs: the protocol's own parts.
     ...(await adapter.redeemParts(scripts.vaultHash, receipts, amount)),
     ...plan.proofs.map((utxo) => referenceInput({ utxo })),
-    validity({ from, until: from + width }),
+    validity({ from, until }),
   ];
   return {
     built: await builder.build(parts, { payer: input.wallet }),
@@ -1589,12 +1641,18 @@ export async function cancelOrder(
       },
     }),
     ...(expired
-      ? [
-          validity({
-            from: Math.max(slotStart(builder, now), Number(item.order.expiresAt)),
-            until: now + (input.ttlMs ?? FILL_TTL_MS),
-          }),
-        ]
+      ? (() => {
+          const from = Math.max(
+            slotStart(builder, now),
+            slotAtOrAfter(builder, Number(item.order.expiresAt)),
+          );
+          return [
+            validity({
+              from,
+              until: slotStart(builder, from + (input.ttlMs ?? FILL_TTL_MS)),
+            }),
+          ];
+        })()
       : authorizationParts(credential, input.authorizer)),
   ];
   return builder.build(parts, { payer: input.wallet });
@@ -1913,10 +1971,50 @@ export function payableFrom(params: VaultParams, e: QueueEntry): number {
 }
 
 /**
+ * Select the longest payable prefix of `linked` (up to `limit`) in strict
+ * queue order, stopping at the first entry blocked by time, reserve, or
+ * `min_junior_bps`.
+ */
+export function selectSettleBatch<T extends { entry: QueueEntry }>(
+  params: VaultParams,
+  old: VaultState,
+  tranche: Tranche,
+  linked: T[],
+  from: number,
+  limit = 10,
+): { nodes: T[]; amounts: bigint[]; next: VaultState } {
+  const nodes: T[] = [];
+  const amounts: bigint[] = [];
+  let next = old;
+  for (const n of linked.slice(0, limit)) {
+    const readyAt =
+      old.woundDown && tranche === "junior"
+        ? Number(n.entry.insertedAt + params.admitDelay)
+        : payableFrom(params, n.entry);
+    if (readyAt > from) break;
+    const [shares, value] = trancheBook(next, tranche);
+    const amount = (n.entry.shares * value) / shares;
+    if (amount > reserveOf(next)) break;
+    const candidate = withTranche(
+      next,
+      tranche,
+      shares - n.entry.shares,
+      value - amount,
+    );
+    if (tranche === "junior" && !old.woundDown && !juniorFloorHolds(params, candidate))
+      break;
+    nodes.push(n);
+    amounts.push(amount);
+    next = candidate;
+  }
+  return { nodes, amounts, next };
+}
+
+/**
  * Build a settlement of up to `limit` first linked nodes: seniors while
  * any are linked, else juniors. Strict order: it stops at the first node
- * still younger than `admit_delay` or, for juniors, in its notice
- * period. Outputs: state, root, then one payout per node in list order.
+ * blocked by `admit_delay`, `junior_notice`, reserve, or `min_junior_bps`.
+ * Outputs: state, root, then one payout per node in list order.
  * Throws if nothing is payable.
  */
 export async function settleQueue(
@@ -1950,53 +2048,36 @@ export async function settleQueue(
     builder,
     input.now ?? (await chainTime(input.provider)),
   );
-  const nodes = queue.linked.slice(0, input.limit ?? 10);
-  const payable = (n: QueueNodeItem) =>
-    old.woundDown && tranche === "junior"
-      ? Number(n.entry.insertedAt + params.admitDelay) <= from
-      : payableFrom(params, n.entry) <= from;
-  const waiting = nodes.findIndex((n) => !payable(n));
-  if (waiting !== -1) nodes.length = waiting; // Strict order: stop at the first waiting.
+  const { nodes, amounts, next } = selectSettleBatch(
+    params,
+    old,
+    tranche,
+    queue.linked,
+    from,
+    input.limit ?? 10,
+  );
   if (nodes.length === 0) {
-    throw new Error(
-      `Head entry is not payable until ${payableFrom(params, queue.linked[0]!.entry)}`,
-    );
+    const head = queue.linked[0]!.entry;
+    const readyAt =
+      old.woundDown && tranche === "junior"
+        ? Number(head.insertedAt + params.admitDelay)
+        : payableFrom(params, head);
+    if (readyAt > from)
+      throw new Error(`Head entry is not payable until ${readyAt}`);
+    const [shares, value] = trancheBook(old, tranche);
+    const amount = (head.shares * value) / shares;
+    if (amount > reserveOf(old))
+      throw new Error("Reserve cannot cover head entry: recall first");
+    throw new Error("Head junior entry would break the junior floor");
   }
   const paid = nodes.map((n) => n.entry);
-
-  let [shares, value] =
-    tranche === "senior"
-      ? [old.seniorShares, old.seniorValue]
-      : [old.juniorShares, old.juniorValue];
-  const amounts: bigint[] = [];
-  for (const e of paid) {
-    const amount = (e.shares * value) / shares;
-    amounts.push(amount);
-    shares -= e.shares;
-    value -= amount;
-  }
-  const next: VaultState =
-    tranche === "senior"
-      ? { ...old, seniorShares: shares, seniorValue: value }
-      : { ...old, juniorShares: shares, juniorValue: value };
 
   const burn: Record<string, bigint> = {
     [SHARE_TOKEN[tranche]]: -paid.reduce((sum, e) => sum + e.shares, 0n),
   };
   for (const n of nodes) burn[queueNodeName(n.key)] = -1n;
 
-  const payout = (e: QueueEntry, amount: bigint) =>
-    output({
-      address: e.owner,
-      value:
-        params.asset.policyId === ""
-          ? { lovelace: e.minUtxo + amount }
-          : {
-              lovelace: e.minUtxo,
-              [params.asset.policyId + params.asset.assetName]: amount,
-            },
-    });
-
+  const protocol = await input.provider.fetchProtocolParameters(Number.NaN);
   const spendVault = (utxo: UTxO) =>
     spend.plutus({ utxo, script: scripts.sources.vault, redeemer: { data: VOID } });
   const root = await continuedOutput(
@@ -2020,7 +2101,7 @@ export async function settleQueue(
     // Positional: state, root, then one payout per node in list order.
     stateOutput(scripts, params, next),
     root.part,
-    ...paid.map((e, i) => payout(e, amounts[i]!)),
+    ...paid.map((e, i) => payoutOutput(params, protocol, e, amounts[i]!)),
     validity({ from, until: from + (input.ttlMs ?? SETTLE_TTL_MS) }),
   ];
   const built = await builder.build(parts, { payer: input.wallet });

@@ -607,12 +607,7 @@ fn entry_is_due(
   lower: Int,
 ) -> Bool {
   let (shares, value) = tranche_book(book, tranche)
-  let after = with_tranche(
-    book,
-    tranche,
-    shares - entry.shares,
-    value - amount,
-  )
+  let after = with_tranche(book, tranche, shares - entry.shares, value - amount)
   and {
     lower >= entry.inserted_at + params.admit_delay,
     when tranche is {

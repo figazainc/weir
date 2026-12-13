@@ -3699,11 +3699,7 @@ test recall_allowed_for_payable_short_junior_head() {
     Transaction {
       ..logic_tx(),
       validity_range: interval.between(after_notice, after_notice + 60_000),
-      inputs: [
-        state_input(p, old),
-        queue_input(j_root, 8),
-        queue_input(a, 9),
-      ],
+      inputs: [state_input(p, old), queue_input(j_root, 8), queue_input(a, 9)],
       reference_inputs: [genesis_ref(), queue_input(empty_root(Senior), 7)],
       outputs: [
         state_output(p, new),

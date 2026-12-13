@@ -11,6 +11,8 @@ import { bundledBlueprint } from "./blueprint.js";
 import {
   admitAction,
   alreadyRegistered,
+  assetValue,
+  boundedUntilBeforeMaturity,
   closeAction,
   createAction,
   harvestAction,
@@ -22,7 +24,9 @@ import {
   fillAction,
   placeOrderAction,
   releaseAction,
+  selectSettleBatch,
   settleAction,
+  slotAtOrAfter,
   windDownAction,
   decodeQueueElement,
   decodeVaultState,
@@ -294,5 +298,96 @@ describe("vault off-chain", () => {
     expect(() => yieldScriptHash(bundledBlueprint!, 10_001n)).toThrow();
     expect(() => yieldScriptHash(bundledBlueprint!, -1n)).toThrow();
     expect(scripts.address).toMatch(/^addr_test1/);
+  });
+
+  it("omits zero native-asset payout quantities", () => {
+    const native: VaultParams = {
+      ...PARAMS,
+      asset: { policyId: "aa".repeat(28), assetName: "757364" },
+    };
+    expect(assetValue(native, 2_000_000n, 0n)).toEqual({ lovelace: 2_000_000n });
+    expect(assetValue(native, 2_000_000n, 500n)).toEqual({
+      lovelace: 2_000_000n,
+      ["aa".repeat(28) + "757364"]: 500n,
+    });
+    expect(assetValue(PARAMS, 2_000_000n, 0n)).toEqual({ lovelace: 2_000_000n });
+    expect(assetValue(PARAMS, 2_000_000n, 500n)).toEqual({ lovelace: 2_000_500n });
+  });
+
+  it("caps settle batches on reserve and junior floor", () => {
+    const base: VaultState = {
+      seniorShares: 800n,
+      juniorShares: 400n,
+      seniorValue: 800n,
+      juniorValue: 400n,
+      deployed: [["11".repeat(28), { principal: 950n, receipts: 950n }]],
+      sponsor: "",
+      sponsorLocked: 0n,
+      minUtxo: 2_000_000n,
+      stakeDeposit: 0n,
+      woundDown: false,
+    };
+    const mk = (tranche: "senior" | "junior", shares: bigint, at = 1_700_000_000_000n) => ({
+      entry: { owner: "", tranche, shares, insertedAt: at, minUtxo: 2_000_000n },
+    });
+    const afterNotice = Number(1_700_000_000_000n + PARAMS.juniorNotice);
+
+    // Reserve is 250: first two seniors (100 + 100) fit, third (100) stops batch.
+    const senior = selectSettleBatch(
+      PARAMS,
+      base,
+      "senior",
+      [mk("senior", 100n), mk("senior", 100n), mk("senior", 100n)],
+      afterNotice,
+    );
+    expect(senior.amounts).toEqual([100n, 100n]);
+    expect(senior.next.seniorValue).toBe(600n);
+
+    // Junior floor is 20%: from 800S/400J, paying 100J -> 300/1100 (27.3%, ok),
+    // paying another 100J -> 200/1000 (20.0%, ok), third 100J -> 100/900 (11.1%, stops).
+    const liquid: VaultState = { ...base, deployed: [] };
+    const junior = selectSettleBatch(
+      PARAMS,
+      liquid,
+      "junior",
+      [mk("junior", 100n), mk("junior", 100n), mk("junior", 100n)],
+      afterNotice,
+    );
+    expect(junior.amounts).toEqual([100n, 100n]);
+    expect(junior.next.juniorValue).toBe(200n);
+
+    // After wind-down, notice and junior floor are waived.
+    const woundDown = selectSettleBatch(
+      PARAMS,
+      { ...liquid, woundDown: true },
+      "junior",
+      [mk("junior", 100n), mk("junior", 100n), mk("junior", 100n)],
+      Number(1_700_000_000_000n + PARAMS.admitDelay),
+    );
+    expect(woundDown.amounts).toEqual([100n, 100n, 100n]);
+  });
+
+  it("aligns validity bounds to slot boundaries", () => {
+    const clock = {
+      slotAt: (ms: number) => Math.floor(ms / 1_000),
+      timeAt: (slot: number) => slot * 1_000,
+    };
+    // Mid-slot maturity: floors to slot start strictly before maturity.
+    const p: VaultParams = { ...PARAMS, maturity: 1_700_000_010_500n };
+    expect(boundedUntilBeforeMaturity(clock, 1_700_000_000_000, 60_000, p)).toBe(
+      1_700_000_010_000,
+    );
+    // Exact slot maturity: maturity - 1 floors to the slot before maturity.
+    const exact: VaultParams = { ...PARAMS, maturity: 1_700_000_010_000n };
+    expect(
+      boundedUntilBeforeMaturity(clock, 1_700_000_000_000, 60_000, exact),
+    ).toBe(1_700_000_009_000);
+    // Already at maturity: throws instead of producing an inverted window.
+    expect(() =>
+      boundedUntilBeforeMaturity(clock, 1_700_000_010_000, 60_000, exact),
+    ).toThrow(/maturity/);
+
+    expect(slotAtOrAfter(clock, 1_700_000_005_000)).toBe(1_700_000_005_000);
+    expect(slotAtOrAfter(clock, 1_700_000_005_250)).toBe(1_700_000_006_000);
   });
 });
