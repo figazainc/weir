@@ -67,7 +67,7 @@ import {
 // Demo server for the tranche-vault dashboard (`just demo`).
 //
 // Roles, as in the architecture: the connected browser wallet is the
-// bank. It sponsors the vault, places deposit orders and withdrawal
+// sponsor. It creates the vault, places deposit orders and withdrawal
 // requests for its clients. This server builds those transactions and
 // the browser wallet only signs them, so the Demeter key never reaches
 // the browser. Our team wallet (MNEMONIC) is the vault's operator and
@@ -119,6 +119,8 @@ const adapter = fakeAdapter(provider, fake);
 
 const store: DemoStore = loadStore(STORE_PATH);
 if (store.vault !== undefined) store.vault.clients ??= [];
+// Stores from before the bank → sponsor rename.
+for (const e of store.log) if ((e.actor as string) === "bank") e.actor = "sponsor";
 // Stores from before logSince: start the log at the current fund's first publish step.
 if (store.logSince === undefined && store.vault !== undefined) {
   store.logSince = store.log.find((e) => e.action === "Publish contracts" && e.detail?.startsWith("1/"))?.at;
@@ -311,7 +313,7 @@ function requireVault(phase?: DemoVault["phase"]): DemoVault {
   return vault;
 }
 
-// ## The bank's wallet, as the browser sends it
+// ## The sponsor's wallet, as the browser sends it
 
 type WalletSnapshot = { address: string; utxos: string[] };
 
@@ -320,9 +322,9 @@ function toBech32(address: string): string {
   return Address.fromBytes(HexBlob(address)).toBech32();
 }
 
-function bankWallet(snapshot: WalletSnapshot | undefined) {
+function sponsorWallet(snapshot: WalletSnapshot | undefined) {
   if (snapshot === undefined || typeof snapshot.address !== "string" || !Array.isArray(snapshot.utxos))
-    throw new HttpError(400, "Connect the bank wallet first.");
+    throw new HttpError(400, "Connect the sponsor wallet first.");
   const address = toBech32(snapshot.address);
   const utxos = snapshot.utxos.map((u) => toMeshUtxo(u));
   return {
@@ -337,41 +339,41 @@ function bankWallet(snapshot: WalletSnapshot | undefined) {
 }
 
 /**
- * The bank wallet minus coins the chain shows as spent. A browser wallet
+ * The sponsor wallet minus coins the chain shows as spent. A browser wallet
  * can lag the chain and keep listing coins an earlier transaction used;
  * a build that selects them is refused ("All inputs are spent"). A coin
  * whose transaction the indexer doesn't know yet is kept: it is too new.
  */
-// Coins our own submitted bank transactions spend. Until those confirm (and
+// Coins our own submitted sponsor transactions spend. Until those confirm (and
 // a while after, while wallet and indexer catch up) the browser wallet still
 // lists them, and a second transaction built on them is refused.
-const bankInFlight = new Map<string, { action: string; refs: Set<string>; settledAt?: number }>();
+const sponsorInFlight = new Map<string, { action: string; refs: Set<string>; settledAt?: number }>();
 const IN_FLIGHT_GRACE_MS = 180_000;
 
 function inFlightRefs(): Set<string> {
   const refs = new Set<string>();
-  for (const [hash, f] of bankInFlight) {
-    if (f.settledAt !== undefined && Date.now() - f.settledAt > IN_FLIGHT_GRACE_MS) bankInFlight.delete(hash);
+  for (const [hash, f] of sponsorInFlight) {
+    if (f.settledAt !== undefined && Date.now() - f.settledAt > IN_FLIGHT_GRACE_MS) sponsorInFlight.delete(hash);
     else for (const r of f.refs) refs.add(r);
   }
   return refs;
 }
 
-/** The bank transaction still waiting for the chain, if any. */
-const confirming = () => [...bankInFlight.values()].find((f) => f.settledAt === undefined);
+/** The sponsor transaction still waiting for the chain, if any. */
+const confirming = () => [...sponsorInFlight.values()].find((f) => f.settledAt === undefined);
 
-async function liveBankWallet(snapshot: WalletSnapshot | undefined) {
-  const raw = bankWallet(snapshot);
+async function liveSponsorWallet(snapshot: WalletSnapshot | undefined) {
+  const raw = sponsorWallet(snapshot);
   const busyRefs = inFlightRefs();
-  const bank = { ...raw, utxos: raw.utxos.filter((u) => !busyRefs.has(`${u.input.txHash}#${u.input.outputIndex}`)) };
-  const addresses = [...new Set(bank.utxos.map((u) => u.output.address))];
+  const sponsor = { ...raw, utxos: raw.utxos.filter((u) => !busyRefs.has(`${u.input.txHash}#${u.input.outputIndex}`)) };
+  const addresses = [...new Set(sponsor.utxos.map((u) => u.output.address))];
   const onChain = new Set(
     (await Promise.all(addresses.map((a) => provider.fetchAddressUTxOs(a))))
       .flat()
       .map((u) => `${u.input.txHash}#${u.input.outputIndex}`),
   );
   const live: UTxO[] = [];
-  for (const u of bank.utxos) {
+  for (const u of sponsor.utxos) {
     if (onChain.has(`${u.input.txHash}#${u.input.outputIndex}`)) live.push(u);
     else if ((await provider.fetchUTxOs(u.input.txHash).catch(() => [])).length === 0) live.push(u);
   }
@@ -380,13 +382,13 @@ async function liveBankWallet(snapshot: WalletSnapshot | undefined) {
     throw new HttpError(409, `"${waiting.action}" is still confirming and is using this wallet's coins. Try again once it shows as done.`);
   if (live.length === 0 && raw.utxos.length > 0)
     throw new HttpError(409, "Your wallet hasn't caught up with the chain yet: every coin it lists is already spent. Wait a minute (or reopen the wallet) and try again.");
-  return { ...bank, utxos: live, wallet: { ...bank.wallet, getUtxos: async () => live } };
+  return { ...sponsor, utxos: live, wallet: { ...sponsor.wallet, getUtxos: async () => live } };
 }
 
 const lovelaceIn = (u: UTxO) =>
   BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0");
 
-// ## Pending bank transactions: built here, signed in the browser
+// ## Pending sponsor transactions: built here, signed in the browser
 
 type PendingBuild = {
   built: BuiltTx;
@@ -401,7 +403,7 @@ function offer(p: PendingBuild) {
   return { txHash: p.built.txHash, tx: p.built.tx, fee: p.built.fee };
 }
 
-// ## Demo bank wallet (DEMO_WALLET=1, for recordings)
+// ## Demo sponsor wallet (DEMO_WALLET=1, for recordings)
 //
 // A CIP-30 wallet the page can connect to without an extension. Its key is
 // HEADLESS_DEMO_MNEMONIC from .env.local, held here; the page asks this server for
@@ -730,12 +732,12 @@ async function status() {
   };
 }
 
-/** The bank wallet as the dashboard shows it: address, ADA and vault units. */
+/** The sponsor wallet as the dashboard shows it: address, ADA and vault units. */
 async function walletInfo(snapshot: WalletSnapshot | undefined) {
   // For the header only: never fail, fall back to what the wallet says.
-  const bank = await liveBankWallet(snapshot).catch(() => bankWallet(snapshot));
+  const sponsor = await liveSponsorWallet(snapshot).catch(() => sponsorWallet(snapshot));
   const total = (unit: string) =>
-    bank.utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
+    sponsor.utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
   let units: Record<Tranche, bigint> | null = null;
   if (store.vault !== undefined && store.vault.phase !== "publishing" && store.vault.phase !== "failed") {
     const { vaultHash } = await scriptsOf(store.vault);
@@ -744,10 +746,10 @@ async function walletInfo(snapshot: WalletSnapshot | undefined) {
       junior: total(vaultHash + Buffer.from("junior").toString("hex")),
     };
   }
-  return { address: bank.address, lovelace: total("lovelace"), units, isSponsor: store.vault?.sponsor === bank.address };
+  return { address: sponsor.address, lovelace: total("lovelace"), units, isSponsor: store.vault?.sponsor === sponsor.address };
 }
 
-// ## Vault setup: our key publishes and registers, the bank signs Create
+// ## Vault setup: our key publishes and registers, the sponsor signs Create
 
 async function pickStakePool(): Promise<string> {
   const configured = (process.env.DEMO_STAKE_POOL ?? "").trim();
@@ -774,17 +776,17 @@ const bps = (v: unknown, fallback: number) => {
 async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
   if (store.vault !== undefined && store.vault.phase !== "failed")
     throw new HttpError(409, "A vault already exists. Reset the demo to create another.");
-  const bank = await liveBankWallet(body.wallet);
+  const sponsor = await liveSponsorWallet(body.wallet);
   const form = body.form ?? {};
   const sponsorLock = BigInt(Math.round(Number(form.sponsorLockAda ?? 100))) * ADA;
   if (sponsorLock < 0n) throw new HttpError(400, "The sponsor lock can't be negative.");
   const pool = await poolStatus();
   if (!pool.launched) throw new HttpError(409, "Launch the strategy pool first.");
 
-  // The seed is the bank's largest UTxO; the bank must not spend it before Create.
-  const seed = [...bank.utxos].sort((a, b) => (lovelaceIn(b) > lovelaceIn(a) ? 1 : -1))[0];
+  // The seed is the sponsor's largest UTxO; the sponsor must not spend it before Create.
+  const seed = [...sponsor.utxos].sort((a, b) => (lovelaceIn(b) > lovelaceIn(a) ? 1 : -1))[0];
   if (seed === undefined || lovelaceIn(seed) < sponsorLock + 20n * ADA)
-    throw new HttpError(400, "The bank wallet needs a UTxO of at least the sponsor lock + 20 ADA.");
+    throw new HttpError(400, "The sponsor wallet needs a UTxO of at least the sponsor lock + 20 ADA.");
 
   const juniorBonusBps = bps(form.juniorBonusBps, 2_000);
   const config: VaultConfig = {
@@ -809,7 +811,7 @@ async function setupVault(body: { wallet?: WalletSnapshot; form?: SetupForm }) {
   };
   const vault: DemoVault = {
     config,
-    sponsor: bank.address,
+    sponsor: sponsor.address,
     sponsorLock,
     refs: {},
     phase: "publishing",
@@ -884,9 +886,9 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
   }
 }
 
-// ## Bank transactions
+// ## Sponsor transactions
 
-type BankBody = {
+type SponsorBody = {
   wallet?: WalletSnapshot;
   kind?: string;
   tranche?: Tranche;
@@ -902,10 +904,10 @@ const trancheOf = (t: unknown): Tranche => {
 };
 
 /** The client an order or request is for, and their tranche slot. */
-function clientOf(vault: DemoVault, body: BankBody): { client: string; tranche: Tranche } {
+function clientOf(vault: DemoVault, body: SponsorBody): { client: string; tranche: Tranche } {
   const found = vault.clients.find((c) => c.name === body.client);
   if (found !== undefined) return { client: found.name, tranche: found.tranche };
-  return { client: (body.client ?? "").trim() || "Bank", tranche: trancheOf(body.tranche) };
+  return { client: (body.client ?? "").trim() || "Sponsor", tranche: trancheOf(body.tranche) };
 }
 
 function addClient(body: { name?: unknown; tranche?: unknown }): Client {
@@ -920,9 +922,9 @@ function addClient(body: { name?: unknown; tranche?: unknown }): Client {
   return client;
 }
 
-async function buildForBank(body: BankBody) {
-  const bank = await liveBankWallet(body.wallet);
-  const input = { ...base, wallet: bank.wallet };
+async function buildForSponsor(body: SponsorBody) {
+  const sponsor = await liveSponsorWallet(body.wallet);
+  const input = { ...base, wallet: sponsor.wallet };
   switch (body.kind) {
     case "create": {
       const vault = requireVault("ready");
@@ -971,8 +973,8 @@ async function buildForBank(body: BankBody) {
       const shares = BigInt(body.shares ?? "0");
       if (shares <= 0n) throw new HttpError(400, "Enter a number of units.");
       // Any UTxO without shares serves as the seed of the node's key.
-      const seed = bank.utxos.find((u) => u.output.amount.length === 1 && lovelaceIn(u) >= 3n * ADA);
-      if (seed === undefined) throw new HttpError(400, "The bank wallet needs a plain ADA UTxO of at least 3 ADA.");
+      const seed = sponsor.utxos.find((u) => u.output.amount.length === 1 && lovelaceIn(u) >= 3n * ADA);
+      if (seed === undefined) throw new HttpError(400, "The sponsor wallet needs a plain ADA UTxO of at least 3 ADA.");
       const { built, entry } = await requestWithdrawal({
         ...input,
         scripts: await scriptsOf(vault),
@@ -980,7 +982,7 @@ async function buildForBank(body: BankBody) {
           ...timing(vault),
         tranche,
         shares,
-        owner: bank.address,
+        owner: sponsor.address,
         seed,
         ...timing(vault, REQUEST_WINDOW_MS),
       });
@@ -1024,11 +1026,11 @@ async function buildForBank(body: BankBody) {
   }
 }
 
-async function submitForBank(body: { txHash?: string; witness?: string }) {
+async function submitForSponsor(body: { txHash?: string; witness?: string }) {
   const p = body.txHash === undefined ? undefined : pending.get(body.txHash);
   if (p === undefined) throw new HttpError(404, "That transaction expired. Build it again.");
   if (typeof body.witness !== "string") throw new HttpError(400, "Missing the wallet's signature.");
-  const entry = addLog("bank", p.action, p.detail);
+  const entry = addLog("sponsor", p.action, p.detail);
   try {
     await p.built.addWitnesses(body.witness);
     await p.built.submit();
@@ -1042,7 +1044,7 @@ async function submitForBank(body: { txHash?: string; witness?: string }) {
     refs: new Set(p.built.inputs.map((u) => `${u.txHash}#${u.outputIndex}`)),
     settledAt: undefined as number | undefined,
   };
-  bankInFlight.set(p.built.txHash, flight);
+  sponsorInFlight.set(p.built.txHash, flight);
   entry.txHash = p.built.txHash;
   persist();
   void confirm(entry, p.built.txHash).then(() => {
@@ -1069,7 +1071,15 @@ async function operatorAction(action: string, body: OperatorBody) {
     case "faucet": {
       const address = toBech32(String(body.address ?? ""));
       const lovelace = BigInt(Math.round(Number(body.amountAda ?? 1000))) * ADA;
-      return operatorTx("Send test ADA", `${lovelace / ADA} ADA to the bank wallet`, async () => {
+      const available = await walletAda(teamAddress);
+      // Keep a little back for our own fees: fills, deploys and recalls.
+      if (available < lovelace + 50n * ADA)
+        throw new HttpError(
+          409,
+          `Our operator wallet has only ${adaText(available)}, not enough to send ${adaText(lovelace)}. ` +
+            `Refill it from the preview faucet: ${teamAddress}`,
+        );
+      return operatorTx("Send test ADA", `${(lovelace / ADA).toLocaleString("en-US")} ADA to the sponsor wallet`, async () => {
         const builder = new TxBuilder({ network, provider });
         return { built: await builder.build([output({ address, value: { lovelace } })], { payer: teamWallet }) };
       });
@@ -1359,16 +1369,16 @@ const server = createServer(async (req, res) => {
     }
     if (route === "POST /api/wallet") return send(res, 200, await walletInfo(body.wallet as WalletSnapshot | undefined));
     if (route === "POST /api/clients") return send(res, 200, addClient(body));
-    if (route === "POST /api/bank/build") {
+    if (route === "POST /api/sponsor/build") {
       try {
-        return send(res, 200, await buildForBank(body as BankBody));
+        return send(res, 200, await buildForSponsor(body as SponsorBody));
       } catch (error) {
         const waiting = confirming();
         if (waiting === undefined || error instanceof HttpError) throw error;
         throw new HttpError(409, `"${waiting.action}" is still confirming and holds some of this wallet's coins, so there isn't enough free to build this. Try again once it shows as done. (${errorText(error)})`);
       }
     }
-    if (route === "POST /api/bank/submit") return send(res, 200, await submitForBank(body));
+    if (route === "POST /api/sponsor/submit") return send(res, 200, await submitForSponsor(body));
     const operator = url.pathname.match(/^\/api\/operator\/([a-z-]+)$/);
     if (operator !== null) {
       const { txHash } = await operatorAction(operator[1]!, body as OperatorBody);

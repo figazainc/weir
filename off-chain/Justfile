@@ -59,7 +59,7 @@ clean:
     @rm -rf node_modules dist
 
 # The fund dashboard on http://localhost:8787 (DEMO_PORT to change it).
-# The browser wallet is the bank; this wallet (MNEMONIC) is the operator
+# The browser wallet is the sponsor; this wallet (MNEMONIC) is the operator
 # and keeper. Needs the blueprint: just -f ../on-chain/Justfile build
 demo: _install
     npm run --silent bundle-blueprint

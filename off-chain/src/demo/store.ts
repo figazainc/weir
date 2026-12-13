@@ -3,15 +3,15 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { OutRef, ScriptName, Tranche, VaultConfig } from "../vault.js";
 
 // The demo's memory between restarts: which vault the dashboard shows,
-// where its scripts were published, and the bank's client labels. The
+// where its scripts were published, and the sponsor's client labels. The
 // chain stays the source of truth for balances; this only holds what the
 // chain cannot tell us (which client an order was for, and the log).
 
 export type LogEntry = {
   id: number;
   at: number;
-  /** Who signed: the connected bank wallet, or our operator key. */
-  actor: "bank" | "operator";
+  /** Who signed: the connected sponsor wallet, or our operator key. */
+  actor: "sponsor" | "operator";
   action: string;
   detail?: string;
   txHash?: string;
@@ -48,14 +48,14 @@ export type ClientMove = {
 
 export type DemoVault = {
   config: VaultConfig;
-  /** Bech32 address of the bank wallet that sponsors the vault. */
+  /** Bech32 address of the sponsor wallet that sponsors the vault. */
   sponsor: string;
   sponsorLock: bigint;
   /** Reference UTxOs of the published scripts. */
   refs: Partial<Record<ScriptName, OutRef>>;
   phase: "publishing" | "ready" | "live" | "failed";
   createTx?: string;
-  /** The bank's clients: mock names, each in one tranche. */
+  /** The sponsor's clients: mock names, each in one tranche. */
   clients: Client[];
   moves: ClientMove[];
 };

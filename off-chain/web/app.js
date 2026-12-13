@@ -1,4 +1,4 @@
-// weir fund dashboard. The connected CIP-30 wallet is the bank: it sponsors
+// weir fund dashboard. The connected CIP-30 wallet is the sponsor: it creates
 // the vault and places subscriptions and redemptions for its clients. The
 // demo server builds every transaction; the wallet only signs. Our operator
 // key (on the server) fills orders, runs the strategy and pays the queue.
@@ -65,7 +65,7 @@ async function api(path, body) {
 }
 
 async function snapshot() {
-  if (!S.wallet) throw new Error("Connect the bank wallet first.");
+  if (!S.wallet) throw new Error("Connect the sponsor wallet first.");
   const { api: w } = S.wallet;
   return { address: await w.getChangeAddress(), utxos: (await w.getUtxos()) ?? [] };
 }
@@ -96,13 +96,13 @@ async function run(label, fn) {
   }
 }
 
-/** Build a bank transaction on the server, sign it in the wallet, submit it. */
-async function bankTx(label, body) {
+/** Build a sponsor transaction on the server, sign it in the wallet, submit it. */
+async function sponsorTx(label, body) {
   return run(label, async () => {
     const wallet = await snapshot();
-    const { txHash, tx } = await api("bank/build", { ...body, wallet });
+    const { txHash, tx } = await api("sponsor/build", { ...body, wallet });
     const witness = await S.wallet.api.signTx(tx, true);
-    return api("bank/submit", { txHash, witness });
+    return api("sponsor/submit", { txHash, witness });
   });
 }
 
@@ -135,7 +135,7 @@ function renderWallet() {
     const found = walletsAvailable();
     el.innerHTML = found.length === 0
       ? `<span class="muted">No Cardano wallet found. Install Lace or Eternl, set to preview.</span>`
-      : `<span class="muted">Bank wallet:</span>` +
+      : `<span class="muted">Sponsor wallet:</span>` +
         found.map((w) => `<button data-act="connect" data-key="${esc(w.key)}">Connect ${esc(w.name)}</button>`).join("");
     return;
   }
@@ -163,29 +163,29 @@ function renderSetup(st) {
   }
   if (!v || v.phase === "failed") {
     return `<section class="panel"><h2>Create a tranched fund</h2>
-      <p>The bank sets the terms. They're fixed in the contract at creation; a different fund is a new vault.</p>
+      <p>The sponsor sets the terms. They're fixed in the contract at creation; a different fund is a new vault.</p>
       ${v?.phase === "failed" ? `<p class="bad">The last setup stopped; see the activity log.
         <button class="small" data-act="resume" ${S.working ? "disabled" : ""}>Resume it</button> or create a new fund below.</p>` : ""}
       <div class="form">
-        ${field("lock", "Bank's first-loss commitment (₳)", 100, "Locked as junior until the fund closes")}
+        ${field("lock", "Sponsor's first-loss commitment (₳)", 100, "Locked as junior until the fund closes")}
         ${field("minJunior", "Minimum junior share (%)", 20, "Senior subscriptions can't push juniors below this")}
         ${field("bonus", "Junior bonus (% of senior yield)", 20, "Paid to juniors for taking first loss")}
         ${field("reserve", "Cash reserve floor (%)", 10, "Kept in the vault, not deployed")}
         ${field("notice", "Junior notice period (min)", 2, "Juniors wait this long before being paid")}
       </div>
-      <button class="primary" data-act="setup" ${!S.wallet || S.working ? "disabled" : ""}>${S.wallet ? "Create fund" : "Connect the bank wallet to create a fund"}</button>
-      <p class="dim" style="margin-top:10px">Our operator key publishes the contracts first (about 5 transactions), then the bank signs Create.</p>
+      <button class="primary" data-act="setup" ${!S.wallet || S.working ? "disabled" : ""}>${S.wallet ? "Create fund" : "Connect the sponsor wallet to create a fund"}</button>
+      <p class="dim" style="margin-top:10px">Our operator key publishes the contracts first (about 5 transactions), then the sponsor signs Create.</p>
     </section>`;
   }
   if (v.phase === "publishing" || v.phase === "ready") {
     const pubs = st.log.filter((e) => e.action === "Publish contracts" || e.action === "Register contracts").reverse();
     const isSponsor = S.walletInfo?.isSponsor;
     return `<section class="panel"><h2>Deploying the fund's contracts</h2>
-      <p>The bank's first-loss commitment: ${ada(v.sponsorLock, 0)}. Our operator key publishes the scripts; the bank's wallet then signs Create.</p>
+      <p>The sponsor's first-loss commitment: ${ada(v.sponsorLock, 0)}. Our operator key publishes the scripts; the sponsor's wallet then signs Create.</p>
       <ul class="steps">${pubs.map((e) => `<li>${statusChip(e.status)} ${esc(e.action)} <span class="muted">${esc(e.detail ?? "")}</span> ${txLink(e.txHash)}</li>`).join("")}
         ${v.phase === "publishing" ? `<li class="muted">Working… each step waits for the chain (~20–60 s).</li>` : ""}</ul>
       ${v.phase === "ready"
-        ? `<button class="primary" data-act="create" ${!isSponsor || S.working ? "disabled" : ""}>Sign Create with the bank wallet</button>
+        ? `<button class="primary" data-act="create" ${!isSponsor || S.working ? "disabled" : ""}>Sign Create with the sponsor wallet</button>
            ${isSponsor ? "" : `<p class="muted">Connect the wallet that started this fund (${short(v.sponsor)}).</p>`}`
         : ""}
       <button class="small danger" data-act="reset" style="margin-left:8px">Start over</button>
@@ -259,11 +259,11 @@ function renderClients(v) {
     .join("");
   const lock = big(v.state.sponsorLocked);
   return `<section class="panel">
-    <div class="panel-head"><h2>Clients</h2><span class="muted">The bank's book. Units are held on-chain by the bank's wallet; client names are labels.</span></div>
+    <div class="panel-head"><h2>Clients</h2><span class="muted">The sponsor's book. Units are held on-chain by the sponsor's wallet; client names are labels.</span></div>
     <table>
       <thead><tr><th>Client</th><th class="num">Invested</th><th class="num">Units</th><th class="num">Value now</th><th class="num">Yield</th><th></th></tr></thead>
       <tbody>${rows}
-        ${lock ? `<tr><td><strong>Bank</strong><div>${trancheChip("junior")} <span class="dim">first loss</span></div></td><td class="num">${ada(v.sponsorLock)}</td><td class="num">${units(lock)}</td><td class="num">${ada(lock * v.price.junior)}</td><td class="num">${signedAda(lock * v.price.junior - big(v.sponsorLock))}</td><td class="dim">locked until close</td></tr>` : ""}
+        ${lock ? `<tr><td><strong>Sponsor</strong><div>${trancheChip("junior")} <span class="dim">first loss</span></div></td><td class="num">${ada(v.sponsorLock)}</td><td class="num">${units(lock)}</td><td class="num">${ada(lock * v.price.junior)}</td><td class="num">${signedAda(lock * v.price.junior - big(v.sponsorLock))}</td><td class="dim">locked until close</td></tr>` : ""}
         <tr class="addrow"><td colspan="6"><div class="actions" style="justify-content:flex-start">
           <input placeholder="New client name" data-draft="newName" value="${esc(d.newName ?? "")}" aria-label="New client name">
           <select data-draft="newTranche" aria-label="Tranche">
@@ -274,7 +274,7 @@ function renderClients(v) {
         </div></td></tr>
       </tbody>
     </table>
-    ${S.wallet ? "" : `<p class="muted">Connect the bank wallet to subscribe or withdraw for a client.</p>`}
+    ${S.wallet ? "" : `<p class="muted">Connect the sponsor wallet to subscribe or withdraw for a client.</p>`}
   </section>`;
 }
 
@@ -368,11 +368,15 @@ function renderLatestExplain(st) {
 /** A ledger refusal, named in a line, with the raw text folded away. */
 function errorBlock(text) {
   const reasons = [...new Set([...text.matchAll(/UtxoFailure \((\w+)/g)].map((m) => m[1]))];
+  if (/All inputs are spent/.test(text)) reasons.push("AllInputsSpent");
+  if (/not confirmed in time/.test(text)) reasons.push("NotConfirmed");
   const known = {
     BadInputsUTxO: "an input was already spent (stale wallet view)",
     OutsideValidityIntervalUTxO: "outside its validity window",
     InsufficientCollateral: "not enough collateral",
     ValueNotConservedUTxO: "inputs and outputs don't balance",
+    AllInputsSpent: "its coins were already spent by another transaction (wait for the previous one to confirm, then retry)",
+    NotConfirmed: "it never made it into a block (often a coin was also used by another transaction); retry",
   };
   const head = reasons.length
     ? `Ledger refused it: ${reasons.map((r) => known[r] ?? r).join("; ")}.`
@@ -385,7 +389,7 @@ function renderLog(st) {
     <div class="log">${st.log
       .map(
         (e) => `<div class="logitem"><div class="row1"><span>${statusChip(e.status)} <strong>${esc(e.action)}</strong>
-            <span class="muted">${e.actor === "bank" ? "bank" : "operator"} · ${esc(e.detail ?? "")}</span></span>
+            <span class="muted">${e.actor === "sponsor" ? "sponsor" : "operator"} · ${esc(e.detail ?? "")}</span></span>
             <span class="dim">${ago(e.at)} ${txLink(e.txHash)}</span></div>
           ${e.error ? errorBlock(e.error) : ""}
           ${e.explain ? explainBlock(e, false) : ""}</div>`,
@@ -478,7 +482,7 @@ document.addEventListener("click", async (e) => {
     case "resume":
       return run("Resume setup", () => api("vault/resume", {}));
     case "create":
-      return bankTx("Create fund", { kind: "create" });
+      return sponsorTx("Create fund", { kind: "create" });
     case "reset":
       if (!confirm("Forget this fund in the dashboard? Its contracts stay on chain.")) return;
       return run("Reset", () => api("vault/reset", {}));
@@ -491,20 +495,20 @@ document.addEventListener("click", async (e) => {
       const amountAda = Number(d[`sub_${b.dataset.id}`] ?? 0);
       if (!(amountAda > 0)) return toast("Enter an amount in ₳.", true);
       d[`sub_${b.dataset.id}`] = "";
-      return bankTx(`Subscribe ${b.dataset.client}`, { kind: "order", client: b.dataset.client, amountAda });
+      return sponsorTx(`Subscribe ${b.dataset.client}`, { kind: "order", client: b.dataset.client, amountAda });
     }
     case "redeem": {
       const u = Number(d[`red_${b.dataset.id}`] ?? 0);
       if (!(u > 0)) return toast("Enter the units to withdraw.", true);
       d[`red_${b.dataset.id}`] = "";
-      return bankTx(`Withdraw for ${b.dataset.client}`, {
+      return sponsorTx(`Withdraw for ${b.dataset.client}`, {
         kind: "request",
         client: b.dataset.client,
         shares: String(Math.round(u * 1e6)),
       });
     }
     case "cancel":
-      return bankTx("Cancel order", { kind: "cancel", order: { txHash: b.dataset.tx, outputIndex: Number(b.dataset.ix) } });
+      return sponsorTx("Cancel order", { kind: "cancel", order: { txHash: b.dataset.tx, outputIndex: Number(b.dataset.ix) } });
     case "op":
       return operator(b.textContent.trim(), b.dataset.op);
     case "deploy": {

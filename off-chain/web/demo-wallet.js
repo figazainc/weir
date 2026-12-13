@@ -1,4 +1,4 @@
-// The demo bank wallet: a CIP-30 wallet served by the local demo server
+// The demo sponsor wallet: a CIP-30 wallet served by the local demo server
 // (DEMO_WALLET=1), so the dashboard can be recorded without an extension.
 // The server holds the key and signs only transactions it built itself.
 (() => {
@@ -22,7 +22,7 @@
   let enabled = false;
   window.cardano = window.cardano ?? {};
   window.cardano.weirdemo = {
-    name: "Demo bank wallet",
+    name: "Demo sponsor wallet",
     icon: "weir-icon.svg",
     apiVersion: "0.1.0",
     enable: async () => ((enabled = true), api),

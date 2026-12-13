@@ -3,13 +3,13 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { config as loadDotenv } from "dotenv";
 import { MeshWallet } from "@meshsdk/core";
 
-// A headless stand-in for the bank's browser wallet, for rehearsing the
+// A headless stand-in for the sponsor's browser wallet, for rehearsing the
 // demo without a browser. It drives the demo server's API exactly as the
 // dashboard does: the server builds, this wallet signs.
 //
-//   npx tsx src/demo/bank-bot.ts address
-//   npx tsx src/demo/bank-bot.ts setup '{"sponsorLockAda":100}'
-//   npx tsx src/demo/bank-bot.ts tx '{"kind":"order","client":"Ana Pereira","amountAda":200}'
+//   npx tsx src/demo/sponsor-bot.ts address
+//   npx tsx src/demo/sponsor-bot.ts setup '{"sponsorLockAda":100}'
+//   npx tsx src/demo/sponsor-bot.ts tx '{"kind":"order","client":"Ana Pereira","amountAda":200}'
 //
 // Its mnemonic is HEADLESS_DEMO_MNEMONIC in .env.local, created on first use.
 
@@ -77,11 +77,11 @@ switch (command) {
     console.log(await api("vault/setup", { wallet: await snapshot(), form: body }));
     break;
   case "tx": {
-    const built = await api("bank/build", { ...body, wallet: await snapshot() });
+    const built = await api("sponsor/build", { ...body, wallet: await snapshot() });
     const witness = await wallet.signTx(String(built.tx), true, false);
-    console.log(await api("bank/submit", { txHash: built.txHash, witness }));
+    console.log(await api("sponsor/submit", { txHash: built.txHash, witness }));
     break;
   }
   default:
-    console.log("usage: bank-bot.ts address | wallet | setup <form json> | tx <body json>");
+    console.log("usage: sponsor-bot.ts address | wallet | setup <form json> | tx <body json>");
 }
