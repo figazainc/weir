@@ -1,0 +1,91 @@
+{
+  "settings": {
+    "seedUtxo": {
+      "txHash": "d72750206d5e4957af475b5cfaa47f73e5db5a3987e5a39ff7b5c4e4dfcf8e0c",
+      "outputIndex": 0
+    },
+    "authKeyHash": "c02072371d7cc153056e6c2e3cb93dbba2cc0f26fea4fbf27ce6471b",
+    "applyDelay": 300000
+  },
+  "pool": {
+    "adminKeyHash": "c02072371d7cc153056e6c2e3cb93dbba2cc0f26fea4fbf27ce6471b"
+  },
+  "vault": {
+    "config": {
+      "seed": {
+        "txHash": "ab766c7ad437245590bb877562d01f8df7df0096785d6450f1ba7e9f4cc3c07a",
+        "outputIndex": 1
+      },
+      "params": {
+        "asset": {
+          "policyId": "",
+          "assetName": ""
+        },
+        "minJuniorBps": "2000n",
+        "minReserveBps": "3000n",
+        "yieldScript": "aa5fb9bfe871882da7911c8e20d13f92ef436ee2c7c003772e69738e",
+        "adapters": [
+          {
+            "adapterHash": "879a7addaceebd946315ddec418b024e7eba1c6a844ecf442e933b5a",
+            "receipt": {
+              "policyId": "f65e8a6f9760a9392c2d8804b26272e2d7b25a58a0aa999ff8de1ec7",
+              "assetName": "72656365697074"
+            },
+            "cap": "600000000n"
+          }
+        ],
+        "settings": {
+          "policyId": "b8c4471ff8ba6b82b9c0f028621118d220c0cc1229317a4adf7043d9",
+          "assetName": "73657474696e6773"
+        },
+        "maturity": "1799767097000n",
+        "juniorNotice": "300000n",
+        "admitDelay": "120000n",
+        "maxValidityWidth": "600000n",
+        "operator": {
+          "kind": "key",
+          "hash": "c02072371d7cc153056e6c2e3cb93dbba2cc0f26fea4fbf27ce6471b"
+        },
+        "fillBatch": "3n",
+        "maxDeployedEntries": "2n"
+      },
+      "stakePool": "9ed23a4a839826d08d7d10f277a91f0e2373ea90251fb33664d52c94",
+      "juniorBonusBps": "2000n"
+    },
+    "references": {
+      "vault": {
+        "txHash": "cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc",
+        "outputIndex": 0
+      },
+      "state": {
+        "txHash": "cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc",
+        "outputIndex": 1
+      },
+      "stake": {
+        "txHash": "cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc",
+        "outputIndex": 2
+      },
+      "yield": {
+        "txHash": "cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc",
+        "outputIndex": 3
+      },
+      "queue": {
+        "txHash": "f7e29ef7e4fbf61b9d86d611414a3d183f2d41b32abb4ec793f7836f0afb7d19",
+        "outputIndex": 0
+      },
+      "orders": {
+        "txHash": "564fc3b76e9afa8e00fdb28564e0bdf1ae9585f368d27aaf84e7f4823439aebc",
+        "outputIndex": 0
+      },
+      "lifecycle": {
+        "txHash": "838a38afed3cd1105692e7ea96bd7115bf2be506f935eef97afcb8118ea03e45",
+        "outputIndex": 0
+      },
+      "capital": {
+        "txHash": "54a3aedfc4cb336877fba1f8cda4c36394c9dcadb332b84cfa9e25540aff8e11",
+        "outputIndex": 0
+      }
+    },
+    "created": "5bcf6d316442c3ea2178cb7f53060195011e80ff2606262f3d6a8946c4097c92"
+  }
+}

@@ -33,20 +33,24 @@ Generated with
 
 ## Preprod Deployment
 
-> **Pending:** deploy to Cardano preprod and fill in the values below.
+Full deployment metadata is saved in
+[`off-chain/deployment.preprod.json`](off-chain/deployment.preprod.json).
+Vault creation tx:
+[`5bcf6d316442c3ea2178cb7f53060195011e80ff2606262f3d6a8946c4097c92`](https://preprod.cardanoscan.io/transaction/5bcf6d316442c3ea2178cb7f53060195011e80ff2606262f3d6a8946c4097c92).
 
-| Component | Script hash / Policy ID | Address / Notes |
+| Component | Script hash / Policy ID | Address / Reference UTxO |
 |---|---|---|
-| `vault` (spend address & share/queue/order policy) | `TBD` | `TBD` |
-| `vault_state` (state NFT policy) | `TBD` | — |
-| `vault_stake` (vault stake credential) | `TBD` | `TBD` (reward address) |
-| `pro_rata_yield` (yield split) | `TBD` | — |
-| `queue_logic` (`Request`, `Admit`, `Settle`) | `TBD` | — |
-| `order_logic` (`PlaceOrder`, `Fill`, `Cancel`) | `TBD` | — |
-| `lifecycle_logic` (`Create`, `WindDown`, `Release`, `Close`, `Harvest`) | `TBD` | — |
-| `capital_logic` (`Deploy`, `Recall`) | `TBD` | — |
-| Settings (`contracts-library`, precompiled) | `TBD` | `TBD` |
-| `fake_lending` / `fake_adapter` (testnet only) | `TBD` | `TBD` |
+| `vault` (spend address & share/queue/order policy) | `183f6752d23ce885754b5408dfff4ddd18187d07dbc44335c29f1ebd` | `addr_test1xqvr7e6j6g7w3pt4fd2q3hllfhw3sxraqldugse4c203a0dpmrgjl5d6ec65qd4yq3k5va648dmjuy9aycf27g3pqu0sce9zac` (`cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc#0`) |
+| `vault_state` (state NFT policy) | `b94a4e011824879df234257bc21d592944ca748ab492c21bb1c64123` | `cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc#1` |
+| `vault_stake` (vault stake credential) | `a1d8d12fd1bace354036a4046d4677553b772e10bd2612af2221071f` | `stake_test17zsa35f06xavud2qx6jqgm2xwa2nkaewzz7jvy40ygssw8ck4r7w2` (`cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc#2`) |
+| `pro_rata_yield` (yield split) | `aa5fb9bfe871882da7911c8e20d13f92ef436ee2c7c003772e69738e` | `cfadfba498a19afa82ba2cd2386941d5212529c59578dd32db6b83294cf459dc#3` |
+| `queue_logic` (`Request`, `Admit`, `Settle`) | `4ba7609d5d013fde1a39ed85048e6dfa08e1df7c3cfec8ea76c16f8e` | `f7e29ef7e4fbf61b9d86d611414a3d183f2d41b32abb4ec793f7836f0afb7d19#0` |
+| `order_logic` (`PlaceOrder`, `Fill`, `Cancel`) | `a9867c4338df6dbe235e8545b5aa287e93a928253da6cb5ca8195545` | `564fc3b76e9afa8e00fdb28564e0bdf1ae9585f368d27aaf84e7f4823439aebc#0` |
+| `lifecycle_logic` (`Create`, `WindDown`, `Release`, `Close`, `Harvest`) | `8382448a0e9f41df91d59a3873e6d961f1746f4ec9eb597e225b03f7` | `838a38afed3cd1105692e7ea96bd7115bf2be506f935eef97afcb8118ea03e45#0` |
+| `capital_logic` (`Deploy`, `Recall`) | `0e94d0dc403889d5d0bb2e0708f76d90d30d3ded3e68bae800dba068` | `54a3aedfc4cb336877fba1f8cda4c36394c9dcadb332b84cfa9e25540aff8e11#0` |
+| Settings (`contracts-library`, precompiled) | `b8c4471ff8ba6b82b9c0f028621118d220c0cc1229317a4adf7043d9` | `addr_test1wzuvg3cllzaxhq4ecrczscs3rrfzpsxvzg5nz7j2macy8kg6ecrvl` |
+| `fake_lending` (testnet only) | `f65e8a6f9760a9392c2d8804b26272e2d7b25a58a0aa999ff8de1ec7` | `addr_test1wrm9azn0jas2jwfv9kyqfvnzwt3d0vj6tzs24xvllr0pa3cstqkdj` |
+| `fake_adapter` (testnet only) | `879a7addaceebd946315ddec418b024e7eba1c6a844ecf442e933b5a` | — |
 
 ## Repo layout
 
