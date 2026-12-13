@@ -315,12 +315,21 @@ export type SettingsInput = {
  * persist once it is submitted.
  */
 export async function launchSettings(
-  input: SettingsInput & { applyDelay?: number; initial: VaultSettings },
+  input: SettingsInput & {
+    applyDelay?: number;
+    initial: VaultSettings;
+    /** The one-shot seed to spend; defaults to the wallet's first UTxO. */
+    seed?: { txHash: string; outputIndex: number };
+  },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
-  const seed = utxos[0];
-  if (seed === undefined) throw new Error("No UTxOs found in wallet");
+  const want = input.seed;
+  const seed =
+    want === undefined
+      ? utxos[0]
+      : utxos.find((u) => u.txHash === want.txHash && u.outputIndex === want.outputIndex);
+  if (seed === undefined) throw new Error(want === undefined ? "No UTxOs found in wallet" : "Seed UTxO not in wallet");
 
   const authKeyHash = paymentKeyHash(changeAddress);
   const deployment: SettingsDeployment = {

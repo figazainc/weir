@@ -187,7 +187,7 @@ function renderSetup(st) {
     </section>`;
   }
   if (v.phase === "publishing" || v.phase === "ready") {
-    const steps = ["Publish contracts", "Register contracts", "Create vault"];
+    const steps = ["Launch Settings", "Publish contracts", "Register contracts", "Create vault"];
     const pubs = st.log.filter((e) => steps.includes(e.action)).reverse();
     return `<section class="panel"><h2>Deploying the fund's contracts</h2>
       <p>The sponsor's first-loss commitment: ${ada(v.sponsorLock, 0)}. The test wallet publishes the scripts, registers them, then creates the fund.</p>

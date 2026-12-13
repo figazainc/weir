@@ -18,8 +18,16 @@ import { Address, HexBlob, toTxUnspentOutput } from "@meshsdk/core-cst";
 import { bundledBlueprint } from "../blueprint.js";
 import { adjustPool, fakeAdapter, fakeLending, launchPool, readPool, valueOf } from "../fake_lending.js";
 import { createWalletFromEnv, loadEnv, resolveNetwork, waitForTx } from "../node.js";
-import { chainTime } from "../settings.js";
 import {
+  chainTime,
+  findSettingsUtxo,
+  launchSettings,
+  type SettingsDeployment,
+  settingsRefFor,
+  type VaultSettings,
+} from "../settings.js";
+import {
+  type AdapterEntry,
   admitNodes,
   cancelOrder,
   createVault,
@@ -371,6 +379,10 @@ async function scriptsOf(vault: DemoVault): Promise<VaultScripts> {
   return scripts;
 }
 
+/** The vault's Settings, as the builders read it; undefined without an admin. */
+const settingsOf = (vault: DemoVault) =>
+  vault.settings === undefined ? undefined : settingsRefFor(vault.settings, networkId);
+
 function requireVault(phase?: DemoVault["phase"]): DemoVault {
   const vault = store.vault;
   if (vault === undefined) throw new HttpError(409, "No vault yet. Create one first.");
@@ -562,7 +574,16 @@ async function vaultStatus(vault: DemoVault, wallet?: string) {
       admitDelay: params.admitDelay,
       maturity: params.maturity,
       fillBatch: params.fillBatch,
+      maxValidityWidth: params.maxValidityWidth,
+      maxDeployedEntries: params.maxDeployedEntries,
+      operator: params.operator,
+      stakePool: vault.config.stakePool,
+      adapters: params.adapters,
     },
+    admin:
+      vault.settings === undefined
+        ? null
+        : { applyDelay: vault.settings.applyDelay, authKeyHash: vault.settings.authKeyHash, launchTx: vault.settingsTx },
     clients: vault.clients,
     creatingClients,
     moves: vault.moves,
@@ -583,6 +604,9 @@ async function vaultStatus(vault: DemoVault, wallet?: string) {
     { name: "Strategy pool (test)", role: "Fake lending protocol we control: earn yield, crash", hash: fake.poolHash, address: fake.poolAddress },
     { name: "Strategy adapter", role: "Values the vault's pool position for the vault", hash: fake.adapterHash },
   ];
+  const sref = settingsOf(vault);
+  if (sref !== undefined)
+    contracts.push({ name: "Settings (admin)", role: "Timelocked admin controls; never moves funds", hash: sref.policyId, address: sref.address, refTx: vault.settingsTx });
   if (vault.phase !== "live") return { ...summary, contracts };
   const read = await readVault(provider, scripts, networkId);
   if (read === undefined) return { ...summary, address: scripts.address, state: null };
@@ -701,7 +725,8 @@ async function status(wallet?: string) {
   return {
     network: env.network,
     chainTime: now,
-    testWallet: { address: testAddress, lovelace: testAda },
+    testWallet: { address: testAddress, keyHash: testKeyHash, lovelace: testAda },
+    testAdapter: { adapterHash: fake.adapterHash, receipt: fake.receipt },
     seedAda: SEED_ADA,
     busy: testSigner.busy,
     pool,
@@ -721,12 +746,36 @@ async function pickStakePool(): Promise<string> {
   return deserializePoolId(pools[0]!);
 }
 
+type AdapterInput = {
+  /** "test": the preview test lending pool. "custom": entered by hand. */
+  kind?: "test" | "custom";
+  adapterHash?: string;
+  receiptPolicy?: string;
+  /** Hex asset name of the receipt token. */
+  receiptName?: string;
+  capAda?: number;
+};
+
+/** The vault's terms. Fields left out keep the dashboard's defaults. */
 type SetupForm = {
   sponsorLockAda?: number;
   minJuniorBps?: number;
   juniorBonusBps?: number;
   minReserveBps?: number;
+  /** Dashboard form; the builder sends `juniorNoticeMs`. */
   juniorNoticeMin?: number;
+  juniorNoticeMs?: number;
+  admitDelayMs?: number;
+  /** POSIX ms. */
+  maturityMs?: number;
+  maxValidityWidthMs?: number;
+  fillBatch?: number;
+  maxDeployedEntries?: number;
+  adapters?: AdapterInput[];
+  operator?: { kind: "test" } | { kind: "key" | "script"; hash?: string };
+  /** Bech32 or hex pool id; blank picks one. */
+  stakePool?: string;
+  admin?: { kind: "none" } | { kind: "test"; applyDelayMs?: number };
 };
 
 const bps = (v: unknown, fallback: number) => {
@@ -735,22 +784,103 @@ const bps = (v: unknown, fallback: number) => {
   return BigInt(n);
 };
 
+const whole = (v: unknown, fallback: number, what: string, min: number) => {
+  const n = Number(v ?? fallback);
+  if (!Number.isSafeInteger(n) || n < min) throw new HttpError(400, `${what} must be a whole number, at least ${min}.`);
+  return BigInt(n);
+};
+
+const HASH28 = /^[0-9a-f]{56}$/;
+const hex = (v: unknown) => String(v ?? "").trim().toLowerCase();
+
+/** Mirrors on-chain `adapters_are_valid` for an ADA vault. */
+function adaptersOf(list: AdapterInput[] | undefined): AdapterEntry[] {
+  const entries = (list ?? [{ kind: "test", capAda: 1_000_000 }]).map((a, i): AdapterEntry => {
+    const n = `Adapter ${i + 1}`;
+    const cap = BigInt(Math.round(Number(a.capAda ?? 0))) * ADA;
+    if (cap <= 0n) throw new HttpError(400, `${n}: the cap must be positive.`);
+    if (a.kind !== "custom") return { adapterHash: fake.adapterHash, receipt: fake.receipt, cap };
+    const adapterHash = hex(a.adapterHash);
+    const policyId = hex(a.receiptPolicy);
+    const assetName = hex(a.receiptName);
+    if (!HASH28.test(adapterHash)) throw new HttpError(400, `${n}: the adapter hash is 56 hex characters.`);
+    if (!HASH28.test(policyId)) throw new HttpError(400, `${n}: the receipt policy id is 56 hex characters.`);
+    if (!/^([0-9a-f]{2}){0,32}$/.test(assetName)) throw new HttpError(400, `${n}: the receipt name is hex, at most 32 bytes.`);
+    return { adapterHash, receipt: { policyId, assetName }, cap };
+  });
+  entries.forEach((a, i) => {
+    for (const b of entries.slice(i + 1)) {
+      if (a.adapterHash === b.adapterHash) throw new HttpError(400, "Each adapter can appear only once.");
+      if (a.receipt.policyId === b.receipt.policyId && a.receipt.assetName === b.receipt.assetName)
+        throw new HttpError(400, "Each adapter needs its own receipt token.");
+    }
+  });
+  return entries;
+}
+
+function operatorOf(op: SetupForm["operator"]) {
+  if (op === undefined || op.kind === "test") return { kind: "key" as const, hash: testKeyHash };
+  if (op.kind !== "key" && op.kind !== "script") throw new HttpError(400, "The operator is a key or a script.");
+  const hash = hex(op.hash);
+  if (!HASH28.test(hash)) throw new HttpError(400, "The operator's hash is 56 hex characters.");
+  return { kind: op.kind, hash };
+}
+
+async function stakePoolOf(v: unknown): Promise<string> {
+  const id = String(v ?? "").trim();
+  if (id === "") return pickStakePool();
+  if (HASH28.test(id.toLowerCase())) return id.toLowerCase();
+  try {
+    return deserializePoolId(id);
+  } catch {
+    throw new HttpError(400, "The stake pool is a pool1… id or 56 hex characters.");
+  }
+}
+
+/** Settings' first value: the vault's own terms, nothing paused. */
+const initialSettings = (config: VaultConfig): VaultSettings => ({
+  depositsPaused: false,
+  adapters: config.params.adapters.map((a) => ({ adapterHash: a.adapterHash, cap: a.cap })),
+  windDown: false,
+  stakePool: config.stakePool,
+  operator: config.params.operator,
+});
+
 async function setupVault(body: { form?: SetupForm }) {
   if (store.vault !== undefined && store.vault.phase !== "failed")
     throw new HttpError(409, "A vault already exists. Reset the demo to create another.");
   const form = body.form ?? {};
   const sponsorLock = BigInt(Math.round(Number(form.sponsorLockAda ?? 100))) * ADA;
   if (sponsorLock < 0n) throw new HttpError(400, "The sponsor lock can't be negative.");
-  const pool = await poolStatus();
-  if (!pool.launched) throw new HttpError(409, "Launch the strategy pool first.");
+  const adapters = adaptersOf(form.adapters);
+  if (adapters.some((a) => a.adapterHash === fake.adapterHash) && !(await poolStatus()).launched)
+    throw new HttpError(409, "Launch the strategy pool first.");
+  const maturity = whole(form.maturityMs, Date.now() + 14 * 86_400_000, "Maturity", 1);
+  if (maturity <= BigInt(Date.now())) throw new HttpError(400, "Maturity must be in the future.");
 
   // The seed is the test wallet's largest UTxO; publishing leaves it alone (see payerOf).
-  const seed = pickSeed(await testPayer.getUtxos(), sponsorLock);
+  const coins = await testPayer.getUtxos();
+  const seed = pickSeed(coins, sponsorLock);
   if (seed === undefined)
     throw new HttpError(
       400,
       `The test wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the preview faucet: ${testAddress}`,
     );
+
+  // An admin: a Settings instance the test wallet's key controls. Its NFT is
+  // a vault parameter, so its seed is fixed here, before the scripts.
+  let settings: SettingsDeployment | undefined;
+  if (form.admin?.kind === "test") {
+    const other = coins.find((u) => refKey(u.input) !== refKey(seed.input) && lovelaceIn(u) >= 10n * ADA);
+    if (other === undefined)
+      throw new HttpError(400, `The Settings launch needs a second UTxO of at least 10 ADA in the test wallet besides the vault's seed: ${testAddress}`);
+    settings = {
+      seedUtxo: { txHash: other.input.txHash, outputIndex: other.input.outputIndex },
+      authKeyHash: testKeyHash,
+      applyDelay: Number(whole(form.admin.applyDelayMs, 0, "The apply delay", 0)),
+    };
+  }
+  const settingsRef = settings === undefined ? undefined : settingsRefFor(settings, networkId);
 
   const juniorBonusBps = bps(form.juniorBonusBps, 2_000);
   const config: VaultConfig = {
@@ -760,17 +890,20 @@ async function setupVault(body: { form?: SetupForm }) {
       minJuniorBps: bps(form.minJuniorBps, 2_000),
       minReserveBps: bps(form.minReserveBps, 1_000),
       yieldScript: yieldScriptHash(blueprint, juniorBonusBps),
-      adapters: [{ adapterHash: fake.adapterHash, receipt: fake.receipt, cap: 1_000_000n * ADA }],
-      settings: null,
-      maturity: BigInt(Date.now() + 14 * 86_400_000),
-      juniorNotice: BigInt(Math.round(Number(form.juniorNoticeMin ?? 2) * 60_000)),
-      maxValidityWidth: BigInt(MAX_WINDOW_MS),
-      admitDelay: 30_000n,
-      operator: { kind: "key", hash: testKeyHash },
-      fillBatch: 3n,
-      maxDeployedEntries: 1n,
+      adapters,
+      settings: settingsRef === undefined ? null : { policyId: settingsRef.policyId, assetName: settingsRef.tokenName },
+      maturity,
+      juniorNotice:
+        form.juniorNoticeMs !== undefined
+          ? whole(form.juniorNoticeMs, 0, "The junior notice", 0)
+          : BigInt(Math.round(Number(form.juniorNoticeMin ?? 2) * 60_000)),
+      maxValidityWidth: whole(form.maxValidityWidthMs, MAX_WINDOW_MS, "The validity window", 60_000),
+      admitDelay: whole(form.admitDelayMs, 30_000, "The admit delay", 0),
+      operator: operatorOf(form.operator),
+      fillBatch: whole(form.fillBatch, 3, "The fill batch", 1),
+      maxDeployedEntries: whole(form.maxDeployedEntries, 1, "Max deployed positions", 0),
     },
-    stakePool: await pickStakePool(),
+    stakePool: await stakePoolOf(form.stakePool),
     juniorBonusBps,
   };
   const vault: DemoVault = {
@@ -779,6 +912,7 @@ async function setupVault(body: { form?: SetupForm }) {
     sponsorLock,
     refs: {},
     phase: "publishing",
+    settings,
     clients: [],
     moves: [],
   };
@@ -791,6 +925,37 @@ async function setupVault(body: { form?: SetupForm }) {
 }
 
 /**
+ * Launch the vault's Settings with the test wallet, spending the seed fixed
+ * at setup. Skipped once launched, or if the NFT is already on chain.
+ */
+async function launchVaultSettings(vault: DemoVault, settings: SettingsDeployment): Promise<void> {
+  if (vault.settingsTx !== undefined) return;
+  if ((await findSettingsUtxo(provider, settingsRefFor(settings, networkId))) !== undefined) {
+    vault.settingsTx = "on chain";
+    persist();
+    return;
+  }
+  const { confirmed } = await operatorTx(
+    "Launch Settings",
+    `admin: the test wallet's key, apply delay ${settings.applyDelay / 1000} s`,
+    async () => {
+      const { built, deployment } = await launchSettings({
+        ...asTest,
+        applyDelay: settings.applyDelay,
+        initial: initialSettings(vault.config),
+        seed: settings.seedUtxo,
+      });
+      if (deployment.authKeyHash !== settings.authKeyHash) throw new Error("The test wallet changed since setup.");
+      return { built };
+    },
+  );
+  const txHash = await confirmed;
+  if (txHash === undefined) throw new Error("The Settings launch did not land.");
+  vault.settingsTx = txHash;
+  persist();
+}
+
+/**
  * Publish the vault's scripts, register its credentials and create it,
  * all with the test wallet. Resumable: steps already done are skipped.
  */
@@ -799,6 +964,8 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
   persist();
   const scripts = vaultScripts(blueprint, vault.config, networkId);
   try {
+    // First, while its seed is still unspent.
+    if (vault.settings !== undefined) await launchVaultSettings(vault, vault.settings);
     let n = 0;
     for (const names of PUBLISH_BATCHES) {
       n++;
@@ -825,9 +992,13 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
       persist();
     }
     await serial(testSigner, "Register contracts", async () => {
-      const entry = addLog("operator", "Register contracts", "withdraw-0 credentials of the vault, yield and adapter");
+      const entry = addLog("operator", "Register contracts", "withdraw-0 credentials of the vault, yield and adapters");
       try {
-        await registerVaultSkipping(asTest, await scriptsOf(vault), [fake.adapterHash]);
+        await registerVaultSkipping(
+          asTest,
+          await scriptsOf(vault),
+          vault.config.params.adapters.map((a) => a.adapterHash),
+        );
         entry.status = "confirmed";
         persist();
       } catch (error) {
@@ -842,6 +1013,7 @@ async function publishAndRegister(vault: DemoVault): Promise<void> {
       const built = await createVault({
         ...asTest,
         scripts,
+        settings: settingsOf(vault),
         config: vault.config,
         sponsor: vault.sponsor,
         sponsorLock: vault.sponsorLock,
@@ -1043,6 +1215,7 @@ async function operatorAction(action: string, body: OperatorBody) {
         const { built, filled, paid } = await fillOrders({
           ...asTest,
           scripts,
+          settings: settingsOf(vault),
           params: vault.config.params,
           ...timing(vault),
           orders,
@@ -1120,6 +1293,7 @@ async function operatorAction(action: string, body: OperatorBody) {
           await deployToAdapter({
             ...asTest,
             scripts: await scriptsOf(vault),
+            settings: settingsOf(vault),
             params: vault.config.params,
           ...timing(vault),
             adapter,
@@ -1262,7 +1436,8 @@ const MIME: Record<string, string> = {
 };
 
 function serveStatic(res: ServerResponse, urlPath: string) {
-  const rel = normalize(urlPath === "/" ? "/index.html" : urlPath).replace(/^(\.\.[/\\])+/, "");
+  const page = urlPath === "/" ? "/index.html" : urlPath === "/builder" || urlPath === "/builder/" ? "/builder.html" : urlPath;
+  const rel = normalize(page).replace(/^(\.\.[/\\])+/, "");
   const file = join(WEB_ROOT, rel);
   if (!file.startsWith(WEB_ROOT) || !existsSync(file)) {
     res.writeHead(404).end("Not found");
@@ -1270,7 +1445,7 @@ function serveStatic(res: ServerResponse, urlPath: string) {
   }
   res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
   let body = readFileSync(file);
-  if (demoWallet && rel.endsWith("index.html"))
+  if (demoWallet && rel.endsWith(".html"))
     body = Buffer.from(body.toString().replace('<script type="module"', '<script src="demo-wallet.js"></script>\n<script type="module"'));
   res.end(body);
 }

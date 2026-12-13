@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
+import type { SettingsDeployment } from "../settings.js";
 import type { OutRef, ScriptName, Tranche, VaultConfig } from "../vault.js";
 
 // The demo's memory between restarts: which vault the dashboard shows,
@@ -61,6 +62,10 @@ export type DemoVault = {
   refs: Partial<Record<ScriptName, OutRef>>;
   phase: "publishing" | "ready" | "live" | "failed";
   createTx?: string;
+  /** The vault's admin: a Settings instance the test wallet's key controls. */
+  settings?: SettingsDeployment;
+  /** Set once the Settings launch is confirmed; Create needs it. */
+  settingsTx?: string;
   /** The fund's clients, each with their own wallet. */
   clients: Client[];
   moves: ClientMove[];
