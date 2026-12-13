@@ -140,7 +140,9 @@ const blueprint = bundledBlueprint;
 
 const envResult = loadEnv();
 if (!envResult.ok) {
-  console.error(`Missing configuration: ${envResult.missing.join(", ")}. See .env.example.`);
+  console.error(
+    `Missing configuration: ${envResult.missing.join(", ")}. Copy .env.example to .env.local and fill in the values.`,
+  );
   process.exit(1);
 }
 const env = envResult.env;
@@ -352,7 +354,7 @@ function signerTx(
           break;
         }
         if (!(entry.error ?? "").includes("not confirmed in time")) break;
-        entry.error = "Expired before a block took it (preview had a long gap between blocks). Rebuilding.";
+        entry.error = `Expired before a block took it (${env.network} had a long gap between blocks). Rebuilding.`;
         persist();
       }
       markConfirmed(landed);
@@ -864,7 +866,7 @@ async function setupVault(body: { form?: SetupForm }) {
   if (seed === undefined)
     throw new HttpError(
       400,
-      `The test wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the preview faucet: ${testAddress}`,
+      `The test wallet needs a UTxO of at least the sponsor lock + 20 ADA. Refill it from the ${env.network} faucet: ${testAddress}`,
     );
 
   // An admin: a Settings instance the test wallet's key controls. Its NFT is
@@ -1145,7 +1147,7 @@ async function clientTrade(id: unknown, body: TradeBody) {
 /** Send test ADA from the test wallet. */
 async function sendTestAda(address: string, to: string) {
   const lovelace = SEED_ADA * ADA;
-  checkCanSend(await walletAda(testAddress), lovelace, testAddress);
+  checkCanSend(await walletAda(testAddress), lovelace, testAddress, env.network);
   return operatorTx("Send test ADA", `${SEED_ADA.toLocaleString("en-US")} ADA to ${to}`, async () => {
     const builder = new TxBuilder({ network, provider });
     return { built: await builder.build([output({ address, value: { lovelace } })], { payer: testPayer }) };

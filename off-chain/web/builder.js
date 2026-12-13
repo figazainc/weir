@@ -3,8 +3,12 @@
 // with the test wallet as sponsor. Not linked from the dashboard.
 
 const $ = (sel) => document.querySelector(sel);
-const EXPLORER = "https://preview.cardanoscan.io";
 const DAY = 86_400_000;
+const netName = () => S.status?.network ?? "preprod";
+const explorerBase = () => {
+  const n = netName();
+  return n === "mainnet" ? "https://cardanoscan.io" : `https://${n}.cardanoscan.io`;
+};
 
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -14,9 +18,9 @@ const ada = (lovelace, digits = 2) =>
 const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
 const txLink = (h) =>
   h && /^[0-9a-f]{64}$/.test(h)
-    ? `<span class="hash"><a href="${EXPLORER}/transaction/${h}" target="_blank" rel="noopener">${short(h)}</a></span>`
+    ? `<span class="hash"><a href="${explorerBase()}/transaction/${h}" target="_blank" rel="noopener">${short(h)}</a></span>`
     : "";
-const addrLink = (a) => (a ? `<span class="hash"><a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a></span>` : "");
+const addrLink = (a) => (a ? `<span class="hash"><a href="${explorerBase()}/address/${a}" target="_blank" rel="noopener">${short(a)}</a></span>` : "");
 const HASH28 = /^[0-9a-f]{56}$/;
 
 function toast(message, isError = false) {
@@ -144,7 +148,7 @@ function notes() {
     add("warn", "Nothing can ever be deployed: the reserve floor is 100%, there are no adapters, or no positions are allowed. Yield is staking rewards only.");
   if (adapters > 0 && maxDep > adapters) add("info", `${maxDep} positions but ${adapters} adapter(s): the extra room is unused, and it costs min-UTxO ADA in the state UTxO.`);
   if (notice <= admit) add("warn", "The junior notice is no longer than the admit delay, so it has no effect: every request already waits the admit delay.");
-  if (num(F.window) < 120) add("warn", "A validity window under 2 minutes can close before a preview block takes the transaction.");
+  if (num(F.window) < 120) add("warn", `A validity window under 2 minutes can close before a ${netName()} block takes the transaction.`);
   if (num(F.fillBatch) > 3)
     add("warn", `Fill batch ${F.fillBatch}: Fill and Recall must pay that many ready entries at once. No execution-budget benchmark exists yet beyond 3; if a gainful Recall can't fit them, exits stall.`);
   if (F.admin === "none")
@@ -279,7 +283,7 @@ function stepCapital(e) {
         "The protocols capital may be deployed to, each through an adapter script, a receipt token that represents the position, and a cap on principal. The list is fixed at creation: an admin can narrow it or lower caps, never add to it, so a compromised admin can't redirect funds.",
       )}
       <div class="adrow">
-        <div class="head"><label class="toggle"><input type="checkbox" data-act="toggle-test" ${F.useTest ? "checked" : ""}> Test lending pool (preview)</label>
+        <div class="head"><label class="toggle"><input type="checkbox" data-act="toggle-test" ${F.useTest ? "checked" : ""}> Test lending pool (${esc(netName())})</label>
           ${pool && !pool.launched ? `<span class="chip warn">not launched</span>` : ""}</div>
         ${F.useTest ? `<div class="fields"><label>Cap (₳)<input data-f="testCap" type="number" min="0" step="any" value="${esc(F.testCap)}"></label></div>${err(e, "testCap")}` : ""}
         <span class="dim">A fake lending protocol the test wallet controls, so a demo can earn or lose on demand. Never on mainnet.${t ? ` Adapter <span class="hash">${short(t.adapterHash)}</span>.` : ""}</span>
@@ -331,7 +335,7 @@ function stepTiming(e) {
       id: "window", label: "Max validity window", param: "max_validity_width", unit: "seconds", value: F.window, e,
       why: p(
         "The widest validity range accepted on Request, Fill, Deploy and Recall. A request's time is the end of its window, so a narrow window keeps the queue's order close to real time, and stops a stale lower bound from hiding payable entries.",
-        "Too narrow, and transactions expire before a block takes them: preview blocks can be a minute or more apart.",
+        `Too narrow, and transactions expire before a block takes them: ${netName()} blocks can be a minute or more apart.`,
       ),
     })}
     ${knob({
@@ -373,7 +377,7 @@ function stepGovernance(e) {
       id: "stakePool", label: "Stake pool", param: "stake_pool", type: "text", value: F.stakePool, e, wide: true,
       why: p(
         "The pool the reserve and queue delegate to; rewards are vault yield. Without an admin it can't change, and a retired pool stops rewards (principal is unaffected).",
-        "Leave blank to use the server's default (DEMO_STAKE_POOL, or the first registered preview pool).",
+        `Leave blank to use the server's default (DEMO_STAKE_POOL, or the first registered ${netName()} pool).`,
       ),
     })}
   </section>`;
@@ -417,7 +421,7 @@ function stepReview(e) {
     ${exists ? `<p class="bad">A fund already exists (${esc(t.vault.phase)}). The demo keeps one fund at a time.
       <button class="small danger" data-act="reset">Forget it</button></p>` : ""}
     <p class="dim">The test wallet ${F.admin === "test" ? "launches the Settings, then " : ""}publishes the contracts (about 5 transactions), registers them, and creates the vault. Each step waits for the chain.</p>
-    <button class="primary" data-act="create" ${bad || exists || S.working ? "disabled" : ""}>Create vault on preview</button>
+    <button class="primary" data-act="create" ${bad || exists || S.working ? "disabled" : ""}>Create vault on ${esc(netName())}</button>
   </section>`;
 }
 
@@ -453,6 +457,8 @@ function render() {
   const st = S.status;
   renderWalletBar(st);
   if (!st) return;
+  const chip = $("#network");
+  if (chip && st.network) chip.textContent = st.network;
   const focused = document.activeElement;
   const fKey = focused?.dataset?.f ?? (focused?.dataset?.ad !== undefined ? `ad${focused.dataset.ad}.${focused.dataset.k}` : null);
   const caret = focused?.selectionStart ?? null;

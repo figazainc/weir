@@ -5,7 +5,6 @@
 // CIP-30 wallet trades the same way: the server builds, the wallet signs.
 
 const $ = (sel) => document.querySelector(sel);
-const EXPLORER = "https://preview.cardanoscan.io";
 
 const S = {
   status: null,
@@ -14,6 +13,12 @@ const S = {
   working: null, // label of the action in flight
   lastExplainId: null,
   adding: [], // names of clients added here whose wallet the server hasn't reported yet
+};
+
+const netName = () => S.status?.network ?? "preprod";
+const explorerBase = () => {
+  const n = netName();
+  return n === "mainnet" ? "https://cardanoscan.io" : `https://${n}.cardanoscan.io`;
 };
 
 // ## Formatting
@@ -31,8 +36,8 @@ const signedAda = (lovelace) => {
 };
 const pct = (part, whole) => (big(whole) === 0 ? "—" : `${((big(part) / big(whole)) * 100).toFixed(1)}%`);
 const short = (h) => (h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "");
-const txLink = (h) => (h ? `<span class="hash"><a href="${EXPLORER}/transaction/${h}" target="_blank" rel="noopener">${short(h)}</a></span>` : "");
-const addrLink = (a) => (a ? `<span class="hash"><a href="${EXPLORER}/address/${a}" target="_blank" rel="noopener">${short(a)}</a></span>` : "");
+const txLink = (h) => (h ? `<span class="hash"><a href="${explorerBase()}/transaction/${h}" target="_blank" rel="noopener">${short(h)}</a></span>` : "");
+const addrLink = (a) => (a ? `<span class="hash"><a href="${explorerBase()}/address/${a}" target="_blank" rel="noopener">${short(a)}</a></span>` : "");
 const ago = (ms) => {
   const s = Math.round((Date.now() - ms) / 1000);
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
@@ -131,7 +136,9 @@ function walletsAvailable() {
 async function connect(key) {
   try {
     const w = await window.cardano[key].enable();
-    if ((await w.getNetworkId()) !== 0) throw new Error("Switch the wallet to a test network (preview).");
+    const expectedId = netName() === "mainnet" ? 1 : 0;
+    if ((await w.getNetworkId()) !== expectedId)
+      throw new Error(`Switch the wallet to ${netName()}.`);
     S.wallet = { name: window.cardano[key].name, api: w, key, address: await w.getChangeAddress() };
     localStorage.setItem("weir.wallet", key);
     await refresh();
@@ -420,7 +427,7 @@ function errorBlock(text) {
 }
 
 function renderLog(st) {
-  return `<section class="panel"><div class="panel-head"><h2>Activity</h2><span class="muted">Every action is a preview transaction</span></div>
+  return `<section class="panel"><div class="panel-head"><h2>Activity</h2><span class="muted">Every action is a ${esc(st.network ?? netName())} transaction</span></div>
     <div class="log">${st.log
       .map(
         (e) => `<div class="logitem"><div class="row1"><span>${statusChip(e.status)} <strong>${esc(e.action)}</strong>
@@ -454,6 +461,8 @@ function render() {
   renderWallet();
   const st = S.status;
   if (!st) return;
+  const chip = $("#network");
+  if (chip && st.network) chip.textContent = st.network;
   const focused = document.activeElement?.dataset?.draft;
   const caret = document.activeElement?.selectionStart ?? null;
   const v = st.vault;

@@ -237,12 +237,17 @@ export function newClient(
 }
 
 /** Test ADA the test wallet can send, keeping 50 ADA back for its own fees. */
-export function checkCanSend(available: bigint, lovelace: bigint, testAddress: string): void {
+export function checkCanSend(
+  available: bigint,
+  lovelace: bigint,
+  testAddress: string,
+  network = "preprod",
+): void {
   if (available < lovelace + 50n * ADA)
     throw new HttpError(
       409,
       `The test wallet has only ${adaText(available)}, not enough to send ${adaText(lovelace)}. ` +
-        `Refill it from the preview faucet: ${testAddress}`,
+        `Refill it from the ${network} faucet: ${testAddress}`,
     );
 }
 

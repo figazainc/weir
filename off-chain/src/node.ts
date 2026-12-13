@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-import { config as loadDotenv } from "dotenv";
+import { parse as parseDotenv } from "dotenv";
 import {
   BlockfrostProvider,
   customNetwork,
@@ -65,14 +65,20 @@ export type EnvResult =
  * falling back to `MNEMONIC`.
  */
 export function loadEnv(
-  envFiles = ["../.env", ".env.local", ".env"],
+  envFiles = ["../.env.local", ".env.local", "../.env", ".env"],
   role?: string,
 ): EnvResult {
   for (const path of envFiles) {
-    if (existsSync(path)) loadDotenv({ path, override: false });
+    if (!existsSync(path)) continue;
+    const parsed = parseDotenv(readFileSync(path, "utf-8"));
+    for (const [key, value] of Object.entries(parsed)) {
+      if ((process.env[key] ?? "").trim() === "" && value.trim() !== "") {
+        process.env[key] = value;
+      }
+    }
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
+  const network = (process.env.CARDANO_NETWORK ?? "preprod") as Network;
   const roleVar = role === undefined ? undefined : mnemonicVar(role);
   const mnemonicRaw =
     (roleVar === undefined ? undefined : process.env[roleVar]) ??
@@ -94,7 +100,7 @@ export function loadEnv(
     if (!apiKey) missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
     provider = {
       kind: "blockfrost",
-      url: demeterUrl(network in NETWORK_IDS ? network : "preview", apiKey),
+      url: demeterUrl(network in NETWORK_IDS ? network : "preprod", apiKey),
     };
   }
 

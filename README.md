@@ -81,20 +81,22 @@ just clean    # Remove build artifacts
 The dashboard (`off-chain/web/`, served by
 `off-chain/src/demo/server.ts`) lets users inspect a live vault, place
 orders, request/admit/settle withdrawals, deploy and recall capital,
-and build new vaults.
+and build new vaults against Cardano preprod.
 
-1. Set `CARDANO_NETWORK=preprod` in `.env` (with `INDEXER_URL` blank).
-2. Copy `off-chain/.env.example` to `off-chain/.env.local` and supply
-   your preprod [Demeter](https://demeter.run) API key
-   (`DEMETER_API_KEY`) and test wallet mnemonic (`MNEMONIC`).
-3. Build the blueprint and start the server:
+1. Copy `.env.example` to `.env.local` (gitignored) and set your
+   preprod [Demeter](https://demeter.run) API key (`DEMETER_API_KEY`)
+   and a funded preprod test wallet seed phrase (`MNEMONIC`):
 
 ```bash
-just build-on-chain
-just -f off-chain/Justfile demo
+cp .env.example .env.local
 ```
 
-Open `http://localhost:8787` (override port with `DEMO_PORT`).
+2. Run the frontend (builds the on-chain blueprint if needed and starts
+   the dashboard on `http://localhost:8787`; override with `DEMO_PORT`):
+
+```bash
+just frontend
+```
 
 ## Development
 

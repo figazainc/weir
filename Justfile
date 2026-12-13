@@ -39,6 +39,14 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Frontend (Dashboard & Vault Builder) ---
+# Builds the blueprint if needed, then starts the dashboard against
+# preprod on http://localhost:8787 (DEMO_PORT to override). Configure
+# DEMETER_API_KEY and MNEMONIC in .env.local (see .env.example).
+frontend: build-on-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · starting dashboard{{NORMAL}}'
+    @just -f off-chain/Justfile demo
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
