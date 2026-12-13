@@ -24,9 +24,9 @@ input:focus{outline:none}
 <div data-screen-label="weir homepage" style="max-width:1280px;margin:0 auto;background:#0C0D10;color:#EDEEF2;font-family:'Schibsted Grotesk',sans-serif">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;padding:24px 56px;border-bottom:1px solid #262931">
     <div style="display:flex;align-items:center;gap:10px"><svg aria-hidden="true" viewBox="0 0 1080 1080" width="32" height="32" style="border-radius:8px;display:block"><rect width="1080" height="1080" fill="#9AA5FF"></rect><g transform="translate(539.8 745.5) scale(0.78)"><path d="M-67.07 0L-336.82 0L-450.96-526.82L-249.99-526.82L-199.75-154.14L-123.17-526.82L139.26-526.82L212.43-161.46L264.63-526.82L451.45-526.82L336.33 0L66.58 0L1.22-376.58L-67.07 0Z" fill="#C6F432"></path></g></svg><span style="font-weight:900;font-size:24px;letter-spacing:-.04em">weir</span></div>
-    <div style="display:flex;gap:36px;font-size:15px;color:#9A9DA8"><a href="#how">How it works</a><a href="#institutions">For institutions</a><a href="#">Docs</a><a href="#">GitHub</a></div>
+    <div style="display:flex;gap:36px;font-size:15px;color:#9A9DA8"><a href="#how">How it works</a><a href="#institutions">For institutions</a><a href="https://github.com/figazainc/weir/blob/master/spec/vault.md">Docs</a><a href="https://github.com/figazainc/weir">GitHub</a></div>
     <div style="display:flex;gap:12px;align-items:center">
-      <a href="#" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;border:1px solid #3A3E48">Try preprod demo</a>
+      <a href="https://github.com/figazainc/weir#frontend-dashboard--vault-builder" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;border:1px solid #3A3E48">Run it on preprod</a>
       <a href="#waitlist" style="font-weight:700;font-size:15px;padding:10px 18px;border-radius:999px;background:#EDEEF2;color:#0C0D10">Join waitlist</a>
     </div>
   </div>
@@ -114,14 +114,14 @@ input:focus{outline:none}
   <div id="institutions" style="background:#16181D;padding:104px 56px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:64px">
     <div style="display:flex;flex-direction:column;gap:20px">
       <span style="font:500 13px 'JetBrains Mono',monospace;letter-spacing:.06em;text-transform:uppercase;color:#9AA5FF">For institutions</span>
-      <h2 style="margin:0;font-size:48px;line-height:.98;font-weight:900;letter-spacing:-.04em;text-wrap:balance">Offer tranched funds without operating crypto infrastructure.</h2>
-      <p style="margin:0;color:#B4B7C0;line-height:1.55;font-size:17px;max-width:420px">You define the terms and approve material transactions. weir encodes them as on-chain rules, while your clients transact in fiat, units and NAV.</p>
+      <h2 style="margin:0;font-size:48px;line-height:.98;font-weight:900;letter-spacing:-.04em;text-wrap:balance">Offer tranched funds you own.</h2>
+      <p style="margin:0;color:#B4B7C0;line-height:1.55;font-size:17px;max-width:420px">You define the terms. weir turns them into on-chain rules that every transaction must follow.</p>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:40px 32px">
-      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">01</span><span style="font-size:20px;font-weight:800">We never hold client money</span><span style="color:#B4B7C0;line-height:1.5">Funds move through licensed ramp partners or your own wallet, and a qualified custodian holds your key.</span></div>
-      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">02</span><span style="font-size:20px;font-weight:800">You own the product</span><span style="color:#B4B7C0;line-height:1.5">You set the strategy allow-list, adapter caps, junior floor, junior bonus, maturity and approval thresholds.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">01</span><span style="font-size:20px;font-weight:800">We never hold client money</span><span style="color:#B4B7C0;line-height:1.5">Funds sit in the on-chain vault, and only its rules can move them.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">02</span><span style="font-size:20px;font-weight:800">You own the product</span><span style="color:#B4B7C0;line-height:1.5">You set the strategy allow-list, adapter caps, junior floor, junior bonus and maturity.</span></div>
       <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">03</span><span style="font-size:20px;font-weight:800">Limits enforced at execution</span><span style="color:#B4B7C0;line-height:1.5">The contract rejects any transaction that breaches your limits, regardless of signer. Compliance is verifiable in real time.</span></div>
-      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">04</span><span style="font-size:20px;font-weight:800">Fiat-native integration</span><span style="color:#B4B7C0;line-height:1.5">A REST API and webhooks handle subscriptions and redemptions. Institutions may also connect their own wallet and custodian.</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px"><span style="font:500 13px 'JetBrains Mono',monospace;color:#9A9DA8">04</span><span style="font-size:20px;font-weight:800">Built on what you already run</span><span style="color:#B4B7C0;line-height:1.5">Connect your own wallet and custodian.</span></div>
     </div>
   </div>
 
